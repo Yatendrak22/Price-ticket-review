@@ -183,7 +183,7 @@ def parse_master_data(excel_files, word_files):
 
 def get_product_family_name(details):
     d = details.strip()
-    m = re.search(r'^(iPhone\s+(?:16\s*Pro\s*Max|16\s*Pro|16\s*Plus|16|15\s*Pro\s*Max|15\s*Pro|15\s*Plus|15|14\s*Plus|14|13|SE))', d, re.I)
+    m = re.search(r'^(iPhone\s+(?:18\s*Pro\s*Max|18\s*Pro|18|17\s*Pro\s*Max|17\s*Pro|17\s*Plus|17|16\s*Pro\s*Max|16\s*Pro|16\s*Plus|16|15\s*Pro\s*Max|15\s*Pro|15\s*Plus|15|14\s*Plus|14|13|SE|Duo))', d, re.I)
     if m:
         return m.group(1).lower()
     m2 = re.search(r'^(iPad\s+mini|iPad\s+Air|iPad\s+Pro|iPad\s*\(A\d+\)|iPad)', d, re.I)
@@ -197,14 +197,51 @@ def get_product_family_name(details):
         return m4.group(1).lower()
     return None
 
-def check_excel_product_on_pdf(item, pdf_text_lower):
+def get_models_on_pdf_layout(pdf_text_lower, pdf_filename=""):
+    """
+    Identifies the EXACT device model families featured on the agency's PDF ticket.
+    Extracts high-confidence model headings (e.g. 'iPhone 17', 'iPad (A16)', 'MacBook Air').
+    """
+    discovered_models = set()
+
+    # Generic patterns for device families across all Apple lines
+    model_patterns = [
+        # iPhone lines
+        r'\biphone\s*18\s*pro\s*max\b', r'\biphone\s*18\s*pro\b', r'\biphone\s*18\b',
+        r'\biphone\s*17\s*pro\s*max\b', r'\biphone\s*17\s*pro\b', r'\biphone\s*17\b',
+        r'\biphone\s*16\s*pro\s*max\b', r'\biphone\s*16\s*pro\b', r'\biphone\s*16\s*plus\b', r'\biphone\s*16\b',
+        r'\biphone\s*15\s*pro\s*max\b', r'\biphone\s*15\s*pro\b', r'\biphone\s*15\s*plus\b', r'\biphone\s*15\b',
+        r'\biphone\s*14\s*plus\b', r'\biphone\s*14\b', r'\biphone\s*13\b', r'\biphone\s*se\b',
+        r'\biphone\s*duo\b',
+        # iPad lines
+        r'\bipad\s*mini\b', r'\bipad\s*air\b', r'\bipad\s*pro\b', r'\bipad\s*\(\s*a\d+\s*\)', r'\bipad\s*\(10th\s*generation\)',
+        # Mac lines
+        r'\bmacbook\s*air\b', r'\bmacbook\s*pro\b', r'\bimac\b', r'\bmac\s*mini\b', r'\bmac\s*studio\b',
+        # Watch lines
+        r'\bapple\s*watch\s*ultra\b', r'\bapple\s*watch\s*series\s*\d+\b', r'\bapple\s*watch\s*se\b'
+    ]
+
+    for pat in model_patterns:
+        m = re.search(pat, pdf_text_lower)
+        if m:
+            clean_name = re.sub(r'\s+', ' ', m.group(0)).strip()
+            discovered_models.add(clean_name)
+        elif pdf_filename:
+            m_fn = re.search(pat, pdf_filename.lower().replace('-', ' ').replace('_', ' '))
+            if m_fn:
+                clean_name = re.sub(r'\s+', ' ', m_fn.group(0)).strip()
+                discovered_models.add(clean_name)
+
+    return discovered_models
+
+def check_excel_product_on_pdf(item, pdf_text_lower, pdf_models_present):
     """
     Determines dynamically if a product from the uploaded Excel exists on this PDF ticket.
-    Uses exact phrase model matching to prevent false positives from numbers in dates, specs, or wattages.
+    Strictly ensures the product belongs to one of the identified models on this layout.
     """
     det = item["details"].lower()
 
-    # 1. ACCESSORIES: Direct keyword presence
+    # 1. ACCESSORIES: Check accessory keyword presence directly
     if 'pencil' in det:
         if 'pro' in det and 'pencil pro' in pdf_text_lower:
             return True
@@ -223,12 +260,20 @@ def check_excel_product_on_pdf(item, pdf_text_lower):
     if 'bluetooth keyboard' in det or 'keyboards' in det:
         return 'keyboard' in pdf_text_lower
 
-    # 2. HARDWARE: Exact Model Family Matching
-    family = get_product_family_name(item["details"])
-    if family:
-        cleaned_family = re.escape(family).replace(r'\(', r'[\(\s]*').replace(r'\)', r'[\)\s]*')
-        pattern = r'(?:\b|^)' + cleaned_family + r'(?:\b|$)'
-        if not re.search(pattern, pdf_text_lower):
+    # 2. HARDWARE: Model Scope Enforcement
+    if pdf_models_present:
+        item_family = get_product_family_name(item["details"])
+        if not item_family:
+            return False
+
+        cleaned_family = re.sub(r'\s+', ' ', item_family).strip()
+        
+        # Does this Excel item's model match any of the models actually on this ticket?
+        model_matched = any(
+            (m in cleaned_family or cleaned_family in m) 
+            for m in pdf_models_present
+        )
+        if not model_matched:
             return False
 
     # 3. Capacity Verification
@@ -242,7 +287,7 @@ def check_excel_product_on_pdf(item, pdf_text_lower):
     if "cellular" in det and "cellular" not in pdf_text_lower:
         return False
 
-    # 5. Glass Type (e.g. Nano-texture vs Standard)
+    # 5. Glass Type
     if "nano-texture" in det and "nano-texture" not in pdf_text_lower:
         return False
 
@@ -329,9 +374,11 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
     # PRODUCT PRICE VERIFICATION
     # Compares against both gross MRP and auto-calculated Net Effective Price
     # -----------------------------------------------------------------
+    pdf_models_present = get_models_on_pdf_layout(pdf_text_lower, original_filename)
+
     matched_products_on_ticket = [
         item for item in price_db 
-        if check_excel_product_on_pdf(item, pdf_text_lower)
+        if check_excel_product_on_pdf(item, pdf_text_lower, pdf_models_present)
     ]
 
     # Group by product model & capacity (e.g. collapse multiple colors with identical prices)
