@@ -101,13 +101,6 @@
             transform: translateY(-2px);
         }
 
-        .dropzone.active-border {
-            border-color: #2563EB;
-            border-style: dashed;
-            background: #F0F7FF;
-            box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.12);
-        }
-
         .dropzone input[type="file"] {
             position: absolute;
             top: 0;
@@ -352,6 +345,42 @@
         .btn-action-small.feat:hover {
             background: #1D4ED8;
         }
+
+        /* Filter Pills & Toolbar */
+        .filter-btn {
+            padding: 7px 16px;
+            border-radius: 999px;
+            font-size: 13px;
+            font-weight: 600;
+            border: 1px solid #D1D5DB;
+            background: #FFFFFF;
+            color: #4B5563;
+            cursor: pointer;
+            transition: all 0.2s ease;
+        }
+
+        .filter-btn:hover {
+            border-color: #2563EB;
+            color: #2563EB;
+        }
+
+        .filter-btn.active {
+            background: #2563EB;
+            color: #FFFFFF;
+            border-color: #2563EB;
+        }
+
+        .filter-btn.fail.active {
+            background: #EF4444;
+            color: #FFFFFF;
+            border-color: #EF4444;
+        }
+
+        .filter-btn.pass.active {
+            background: #10B981;
+            color: #FFFFFF;
+            border-color: #10B981;
+        }
     </style>
 </head>
 <body>
@@ -399,7 +428,6 @@
         </button>
     </div>
 
-    <!-- Results Container -->
     <div class="results-container" id="results-panel">
         <div class="scorecard">
             <div class="stat-card">
@@ -416,14 +444,12 @@
             </div>
         </div>
 
-        <!-- Master ZIP Download -->
         <div class="downloads-banner">
             <a href="#" class="btn-download" id="dl-zip">
                 📦 Download All as ZIP (Redlined + Corrected PDFs)
             </a>
         </div>
 
-        <!-- Per-File Table -->
         <h3 style="font-size: 18px; margin-bottom: 12px;">Processed Files & Action Items</h3>
         <div class="table-wrapper">
             <table>
@@ -439,9 +465,37 @@
             </table>
         </div>
 
-        <!-- Detailed Discrepancy Breakdown Table -->
-        <div id="detailed-findings-section" style="margin-top: 32px; display: none;">
-            <h3 style="font-size: 18px; margin-bottom: 12px;">Detailed Inspection Log (Line-by-Line Breakdown)</h3>
+        <!-- Detailed Discrepancy Breakdown Table with Interactive Header Filter -->
+        <div id="detailed-findings-section" style="margin-top: 36px; display: none;">
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px;">
+                <h3 style="font-size: 18px; font-weight: 700; color: #111827;">Detailed Inspection Log (Line-by-Line Breakdown)</h3>
+                
+                <!-- Quick Filter Buttons -->
+                <div style="display: flex; gap: 8px; align-items: center;">
+                    <button class="filter-btn active" id="btn-filter-all" onclick="applyStatusFilter('all')">All (<span id="count-all">0</span>)</button>
+                    <button class="filter-btn fail" id="btn-filter-fail" onclick="applyStatusFilter('fail')">❌ Failed Only (<span id="count-fail">0</span>)</button>
+                    <button class="filter-btn pass" id="btn-filter-pass" onclick="applyStatusFilter('pass')">✅ Passed Only (<span id="count-pass">0</span>)</button>
+                </div>
+            </div>
+
+            <!-- Search and Column Dropdown Filter Bar -->
+            <div style="display: flex; gap: 12px; margin-bottom: 16px; flex-wrap: wrap;">
+                <input type="text" id="log-search-input" onkeyup="filterLogRows()" placeholder="🔍 Filter by product or parameter (e.g. iPhone 16, EMI, Cashback)..." style="flex: 1; min-width: 260px; padding: 10px 14px; border: 1px solid #D1D5DB; border-radius: 10px; font-size: 13px; outline: none;">
+                <select id="log-category-filter" onchange="filterLogRows()" style="padding: 10px 14px; border: 1px solid #D1D5DB; border-radius: 10px; font-size: 13px; background: #fff; cursor: pointer;">
+                    <option value="all">All Categories</option>
+                    <option value="Product Price Verification">Product Price Verification</option>
+                    <option value="Affordability / Offers">Affordability / Offers</option>
+                    <option value="Product Authorization Check">Product Authorization Check</option>
+                    <option value="Legal Compliance">Legal Compliance</option>
+                    <option value="Terms & Conditions">Terms & Conditions</option>
+                </select>
+                <select id="log-status-filter" onchange="applyStatusFilter(this.value)" style="padding: 10px 14px; border: 1px solid #D1D5DB; border-radius: 10px; font-size: 13px; background: #fff; cursor: pointer;">
+                    <option value="all">Filter Status: All</option>
+                    <option value="fail">Filter Status: Failed Only</option>
+                    <option value="pass">Filter Status: Passed Only</option>
+                </select>
+            </div>
+
             <div class="table-wrapper">
                 <table>
                     <thead>
@@ -473,6 +527,10 @@
     let excelFilesList = [];
     let wordFilesList = [];
     let pdfFilesList = [];
+
+    // Filter states
+    let activeStatusFilter = 'all';
+    let currentFindingsData = [];
 
     function checkReady() {
         const hasPdf = (pdfFilesList.length > 0 || (filePdf.files && filePdf.files.length > 0));
@@ -635,6 +693,54 @@
         checkReady();
     });
 
+    // Filtering Functions
+    function applyStatusFilter(status) {
+        activeStatusFilter = status;
+        
+        // Update button states
+        document.getElementById('btn-filter-all').classList.toggle('active', status === 'all');
+        document.getElementById('btn-filter-fail').classList.toggle('active', status === 'fail');
+        document.getElementById('btn-filter-pass').classList.toggle('active', status === 'pass');
+
+        // Update dropdown state
+        document.getElementById('log-status-filter').value = status;
+
+        filterLogRows();
+    }
+
+    function filterLogRows() {
+        const searchVal = (document.getElementById('log-search-input').value || '').toLowerCase().trim();
+        const catVal = document.getElementById('log-category-filter').value;
+        const tbody = document.getElementById('detailed-findings-body');
+        const rows = tbody.getElementsByTagName('tr');
+
+        for (let i = 0; i < rows.length; i++) {
+            const row = rows[i];
+            const rowStatus = row.getAttribute('data-status'); // 'pass' or 'fail'
+            const rowCategory = row.getAttribute('data-category');
+            const rowText = row.textContent.toLowerCase();
+
+            let show = true;
+
+            // Status filter
+            if (activeStatusFilter !== 'all' && rowStatus !== activeStatusFilter) {
+                show = false;
+            }
+
+            // Category filter
+            if (show && catVal !== 'all' && rowCategory !== catVal) {
+                show = false;
+            }
+
+            // Text search filter
+            if (show && searchVal && !rowText.includes(searchVal)) {
+                show = false;
+            }
+
+            row.style.display = show ? '' : 'none';
+        }
+    }
+
     async function runBatchAudit() {
         btnRun.disabled = true;
         btnRun.textContent = "Processing Batch Queue...";
@@ -686,7 +792,7 @@
                 document.getElementById('dl-zip').href = data.batch_summary.zip_download;
             }
 
-            // Render Table
+            // Render Processed Files & Action Items Table
             const tbody = document.getElementById('files-table-body');
             tbody.innerHTML = '';
 
@@ -712,11 +818,21 @@
             detailedTbody.innerHTML = '';
             
             const allFindings = data.findings || [];
+            currentFindingsData = allFindings;
+
+            let failCount = 0;
+            let passCount = 0;
+
             if (allFindings.length > 0) {
                 detailedSection.style.display = 'block';
                 allFindings.forEach(item => {
                     const row = document.createElement('tr');
                     const isItemFail = item.status === 'fail';
+                    if (isItemFail) failCount++; else passCount++;
+
+                    row.setAttribute('data-status', item.status);
+                    row.setAttribute('data-category', item.category);
+
                     row.innerHTML = `
                         <td><strong>${item.category}</strong></td>
                         <td>${item.type}</td>
@@ -726,6 +842,15 @@
                     `;
                     detailedTbody.appendChild(row);
                 });
+
+                // Update filter counter numbers
+                document.getElementById('count-all').textContent = allFindings.length;
+                document.getElementById('count-fail').textContent = failCount;
+                document.getElementById('count-pass').textContent = passCount;
+
+                // Re-apply any active filter
+                applyStatusFilter(activeStatusFilter);
+
             } else {
                 detailedSection.style.display = 'none';
             }
