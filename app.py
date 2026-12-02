@@ -109,18 +109,14 @@ def parse_master_data(excel_files, word_files):
                     raw_details = normalize(get_val(details_idx))
 
                     if num_mrp and raw_details:
-                        # Extract cashback and discounts
                         cb_val = extract_numeric(get_val(cb_non_emi))
                         if not cb_val:
                             cb_val = extract_numeric(get_val(cb_emi))
 
-                        # Extract loan installment (ignoring small indices like 21 or 24 tenor counts)
                         raw_loan = extract_numeric(get_val(loan_idx))
                         loan_val = raw_loan if (raw_loan and raw_loan >= 100) else None
 
-                        # Dynamic Effective Price:
-                        # 1. From explicit column in Excel if given
-                        # 2. Or calculated automatically: MRP - Cashback
+                        # Dynamic Effective Price Calculation
                         eff_val = extract_numeric(get_val(eff_idx))
                         if not eff_val and cb_val and num_mrp > cb_val:
                             eff_val = num_mrp - cb_val
@@ -185,36 +181,72 @@ def parse_master_data(excel_files, word_files):
         
     return price_db, terms_clauses, ", ".join(excel_names), all_raw_numbers
 
+def get_product_family_name(details):
+    d = details.strip()
+    m = re.search(r'^(iPhone\s+(?:16\s*Pro\s*Max|16\s*Pro|16\s*Plus|16|15\s*Pro\s*Max|15\s*Pro|15\s*Plus|15|14\s*Plus|14|13|SE))', d, re.I)
+    if m:
+        return m.group(1).lower()
+    m2 = re.search(r'^(iPad\s+mini|iPad\s+Air|iPad\s+Pro|iPad\s*\(A\d+\)|iPad)', d, re.I)
+    if m2:
+        return m2.group(1).lower()
+    m3 = re.search(r'^(MacBook\s+Air|MacBook\s+Pro|iMac|Mac\s+mini|Mac\s+Studio)', d, re.I)
+    if m3:
+        return m3.group(1).lower()
+    m4 = re.search(r'^(Apple\s+Watch\s+Ultra|Apple\s+Watch\s+Series\s*\d+|Apple\s+Watch\s+SE|Apple\s+Watch)', d, re.I)
+    if m4:
+        return m4.group(1).lower()
+    return None
+
 def check_excel_product_on_pdf(item, pdf_text_lower):
     """
     Determines dynamically if a product from the uploaded Excel exists on this PDF ticket.
-    Uses meaningful token intersection (model, capacity, connectivity) without hardcoding.
+    Uses exact phrase model matching to prevent false positives from numbers in dates, specs, or wattages.
     """
     det = item["details"].lower()
 
-    # Split details into meaningful tokens (excluding color finishes which share the same price)
-    det_clean = re.sub(r'[\s\-]+(silver|blue|pink|yellow|midnight|starlight|space grey|space black|black|white|gold|natural|teal|ultramarine).*', '', det, flags=re.IGNORECASE)
-    
-    # Capacity token (128GB, 256GB, etc.)
-    cap_match = re.search(r'\b(\d+gb|\d+tb)\b', det_clean)
-    if cap_match:
-        cap = cap_match.group(1)
-        if cap not in pdf_text_lower:
+    # 1. ACCESSORIES: Direct keyword presence
+    if 'pencil' in det:
+        if 'pro' in det and 'pencil pro' in pdf_text_lower:
+            return True
+        if 'usb-c' in det and ('pencil (usb-c)' in pdf_text_lower or 'pencil usb-c' in pdf_text_lower):
+            return True
+        if ('1st' in det or 'first' in det) and '1st generation' in pdf_text_lower:
+            return True
+        return 'apple pencil' in pdf_text_lower
+
+    if 'magic keyboard' in det:
+        return 'magic keyboard' in pdf_text_lower
+
+    if 'smart folio' in det:
+        return 'smart folio' in pdf_text_lower
+
+    if 'bluetooth keyboard' in det or 'keyboards' in det:
+        return 'keyboard' in pdf_text_lower
+
+    # 2. HARDWARE: Exact Model Family Matching
+    family = get_product_family_name(item["details"])
+    if family:
+        cleaned_family = re.escape(family).replace(r'\(', r'[\(\s]*').replace(r'\)', r'[\)\s]*')
+        pattern = r'(?:\b|^)' + cleaned_family + r'(?:\b|$)'
+        if not re.search(pattern, pdf_text_lower):
             return False
 
-    # Connectivity
-    if "cellular" in det_clean and "cellular" not in pdf_text_lower:
+    # 3. Capacity Verification
+    cap_match = re.search(r'\b(\d+gb|\d+tb)\b', det)
+    if cap_match:
+        cap = cap_match.group(1)
+        if not re.search(r'\b' + cap + r'\b', pdf_text_lower):
+            return False
+
+    # 4. Connectivity Verification
+    if "cellular" in det and "cellular" not in pdf_text_lower:
         return False
 
-    # Glass type (nano-texture vs standard)
-    if "nano-texture" in det_clean and "nano-texture" not in pdf_text_lower:
+    # 5. Glass Type (e.g. Nano-texture vs Standard)
+    if "nano-texture" in det and "nano-texture" not in pdf_text_lower:
         return False
 
-    # Extract primary product words
-    tokens = [w for w in re.findall(r'\b[a-zA-Z0-9]{2,}\b', det_clean) if w not in ['with', 'glass', 'inch', 'generation', 'model', 'optional']]
-    
-    match_count = sum(1 for t in tokens if t in pdf_text_lower)
-    return len(tokens) > 0 and match_count == len(tokens)
+    return True
 
 def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel_filename, all_raw_numbers, session_id):
     safe_base = os.path.splitext(os.path.basename(original_filename))[0]
@@ -394,7 +426,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
 
         lowest_model_item = min(hardware_items_on_ticket, key=lambda x: x["computed_effective"])
         exp_starting_price = lowest_model_item["computed_effective"]
-        lowest_model_name = re.sub(r'[\s\-]+(silver|blue|pink|yellow|midnight|starlight|space grey|space black|black|white|gold|natural|teal|ultramarine).*', '', lowest_model_item["details"], flags=re.IGNORECASE).strip()
+        lowest_model_name = re.sub(r'[\s\-]+(silver|blue|pink|yellow|midnight|starlight|space grey|space black|black|white).*', '', lowest_model_item["details"], flags=re.IGNORECASE).strip()
 
     # C) Starting effective price check (Top Right Header)
     starting_match = re.search(r'starting\s*₹?\s*(\d[\d,]*)\*?', normalized_full_text, re.IGNORECASE)
