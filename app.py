@@ -67,7 +67,7 @@ def parse_master_data(excel_files, word_files):
                 if ws.max_row < 2:
                     continue
 
-                # 1. Harvest every single numeric scalar from this entire sheet as a blanket whitelist
+                # Harvest every single numeric scalar from this entire sheet as a blanket whitelist
                 for r in ws.iter_rows(min_row=2, values_only=True):
                     for cell in r:
                         if isinstance(cell, (int, float)):
@@ -90,12 +90,12 @@ def parse_master_data(excel_files, word_files):
                     return None
 
                 mpn_idx = find_idx(["mpn", "part number", "sku"])
-                details_idx = find_idx(["product details", "product", "details", "description", "title"])
-                mrp_idx = find_idx(["mrp", "price", "regular price"], avoid_keywords=["effective", "cashback", "emi", "loan"])
-                eff_idx = find_idx(["cashback effective price", "effective price on cards", "effective price"])
-                loan_idx = find_idx(["24|0", "24 | 0", "price ticket - emi", "ticket - emi", "loans 24|0", "24|0 scheme", "loans", "emi"], avoid_keywords=["cashback", "credit card", "discount"])
-                cb_non_emi = find_idx(["instant store discount/dg", "instant store discount", "cashback: icici bank credit card non emi", "non emi", "cashback"], avoid_keywords=["emi"])
-                cb_emi = find_idx(["cashback: icici bank credit card emi", "emi cashback", "cashback"])
+                details_idx = find_idx(["product details", "product", "details", "description", "title", "model"])
+                mrp_idx = find_idx(["mrp", "regular price", "price"], avoid_keywords=["effective", "cashback", "emi", "loan", "discount", "offer"])
+                eff_idx = find_idx(["effective price", "cashback effective", "price on card", "price on cards", "offer price", "net price"])
+                loan_idx = find_idx(["24|0", "24 | 0", "price ticket - emi", "ticket - emi", "loans 24|0", "24|0 scheme", "loans", "emi", "loan"], avoid_keywords=["cashback", "credit card", "discount"])
+                cb_non_emi = find_idx(["instant store discount", "discount/dg", "store discount", "discount", "non emi", "cashback"], avoid_keywords=["emi"])
+                cb_emi = find_idx(["cashback: icici bank credit card emi", "emi cashback", "cashback", "bank credit", "card cashback"])
                 scheme_idx = find_idx(["schemes", "scheme"])
 
                 for row in ws.iter_rows(min_row=2, values_only=True):
@@ -109,14 +109,23 @@ def parse_master_data(excel_files, word_files):
                     raw_details = normalize(get_val(details_idx))
 
                     if num_mrp and raw_details:
-                        eff_val = extract_numeric(get_val(eff_idx))
-                        
-                        raw_loan = extract_numeric(get_val(loan_idx))
-                        loan_val = raw_loan if (raw_loan and raw_loan >= 100) else None
-                        
+                        # Extract cashback and discounts
                         cb_val = extract_numeric(get_val(cb_non_emi))
                         if not cb_val:
                             cb_val = extract_numeric(get_val(cb_emi))
+
+                        # Extract loan installment (ignoring small indices like 21 or 24 tenor counts)
+                        raw_loan = extract_numeric(get_val(loan_idx))
+                        loan_val = raw_loan if (raw_loan and raw_loan >= 100) else None
+
+                        # Dynamic Effective Price:
+                        # 1. From explicit column in Excel if given
+                        # 2. Or calculated automatically: MRP - Cashback
+                        eff_val = extract_numeric(get_val(eff_idx))
+                        if not eff_val and cb_val and num_mrp > cb_val:
+                            eff_val = num_mrp - cb_val
+                        elif eff_val is None and cb_val and num_mrp > cb_val:
+                            eff_val = num_mrp - cb_val
 
                         item = {
                             "mpn": str(get_val(mpn_idx) or "").strip(),
@@ -285,48 +294,65 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
 
     # -----------------------------------------------------------------
     # BIDIRECTIONAL CHECK 2:
-    # FOR PRODUCTS IN EXCEL THAT ARE ON THIS TICKET -> VERIFY PRICE MATCH
-    # Accepts either the standard MRP or the Net Effective Price on Cards
+    # PRODUCT PRICE VERIFICATION
+    # Compares against both gross MRP and auto-calculated Net Effective Price
     # -----------------------------------------------------------------
     matched_products_on_ticket = [
         item for item in price_db 
         if check_excel_product_on_pdf(item, pdf_text_lower)
     ]
 
-    seen_items = set()
+    # Group by product model & capacity (e.g. collapse multiple colors with identical prices)
+    configs = {}
     for item in matched_products_on_ticket:
         clean_title = re.sub(r'[\s\-]+(silver|blue|pink|yellow|midnight|starlight|space grey|space black|black|white|gold|natural|teal|ultramarine).*', '', item["details"], flags=re.IGNORECASE).strip()
-        key = (clean_title.lower(), item["mrp_num"])
-        if key in seen_items:
-            continue
-        seen_items.add(key)
+        if clean_title not in configs:
+            configs[clean_title] = []
+        configs[clean_title].append(item)
 
-        exp_mrp = item["mrp_num"]
-        exp_eff = item.get("effective_num")
-        price_matched = (exp_mrp in pdf_numeric_prices) or (exp_eff and exp_eff in pdf_numeric_prices)
+    for clean_title, items_group in configs.items():
+        allowed_mrps = [it["mrp_num"] for it in items_group if it.get("mrp_num")]
+        allowed_effs = [it["effective_num"] for it in items_group if it.get("effective_num")]
         
-        display_expected = format_inr(exp_mrp)
-        found_display = "Price Mismatch / Not Found in PDF"
-        if exp_mrp in pdf_numeric_prices:
-            found_display = format_inr(exp_mrp)
-        elif exp_eff and exp_eff in pdf_numeric_prices:
-            found_display = format_inr(exp_eff)
-            display_expected = f"{format_inr(exp_eff)} (Net Effective on Card)"
+        # Check if either MRP or Net Effective price is present in the PDF
+        matched_mrp = next((m for m in allowed_mrps if m in pdf_numeric_prices), None)
+        matched_eff = next((e for e in allowed_effs if e in pdf_numeric_prices), None)
 
-        audit_findings.append({
-            "category": "Product Price Verification",
-            "type": clean_title,
-            "found": found_display,
-            "expected": display_expected,
-            "status": "pass" if price_matched else "fail"
-        })
+        if matched_mrp:
+            audit_findings.append({
+                "category": "Product Price Verification",
+                "type": clean_title,
+                "found": format_inr(matched_mrp),
+                "expected": format_inr(matched_mrp),
+                "status": "pass"
+            })
+        elif matched_eff:
+            base_mrp = allowed_mrps[0] if allowed_mrps else matched_eff
+            audit_findings.append({
+                "category": "Product Price Verification",
+                "type": clean_title,
+                "found": f"{format_inr(matched_eff)} (Effective on Card)",
+                "expected": f"{format_inr(matched_eff)} (Effective: {format_inr(base_mrp)} minus Cashback)",
+                "status": "pass"
+            })
+        else:
+            expected_str = format_inr(allowed_mrps[0]) if allowed_mrps else "Catalog Price"
+            if allowed_effs and allowed_effs[0]:
+                expected_str += f" or {format_inr(allowed_effs[0])} (Effective on Card)"
 
-        if not price_matched:
+            audit_findings.append({
+                "category": "Product Price Verification",
+                "type": clean_title,
+                "found": "Price Mismatch / Not Found in PDF",
+                "expected": expected_str,
+                "status": "fail"
+            })
+
             for r in page.search_for(clean_title[:15]):
                 annot = page.add_highlight_annot(r)
                 annot.set_colors(stroke=(1, 0, 0))
                 annot.update()
-                note = page.add_text_annot(r.top_right, f"PRICE ERROR: Expected MRP {format_inr(exp_mrp)} from {excel_filename}")
+                note = page.add_text_annot(r.top_right, f"PRICE ERROR: Expected {expected_str} from {excel_filename}")
                 note.update()
 
     # Check for unpopulated template placeholders
@@ -417,27 +443,27 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     note = page.add_text_annot(r.top_right, f"TOP-RIGHT EMI ERROR: Stated {format_inr(pdf_emi)} p.m., but lowest EMI from Excel is {format_inr(exp_emi)} p.m.")
                     note.update()
 
-    # E) T&C Cashback sentences verification
-    cb_sentence_match = re.search(r'instant\s+cashback\s+of\s+₹?\s*(\d[\d,]*)\s*(?:&|and)\s*₹?\s*(\d[\d,]*)\s*is\s+available\s+on\s*([^\.]+)', normalized_full_text, re.IGNORECASE)
-    if cb_sentence_match and len(matched_products_on_ticket) > 0:
-        pdf_cb_first = extract_numeric(cb_sentence_match.group(1))
-        pdf_cb_second = extract_numeric(cb_sentence_match.group(2))
+    # E) Model Cashback Verification in T&C and Banner
+    unique_models = {}
+    for it in hardware_items_on_ticket:
+        words = it["details"].split()
+        family = words[0] + " " + words[1] if len(words) > 1 else it["details"]
+        if family not in unique_models and it.get("cashback_num"):
+            unique_models[family] = it["cashback_num"]
 
-        unique_models = {}
-        for it in hardware_items_on_ticket:
-            family = it["details"].split()[0] + " " + it["details"].split()[1] if len(it["details"].split()) > 1 else it["details"]
-            if family not in unique_models and it.get("cashback_num"):
-                unique_models[family] = it["cashback_num"]
-
-        for model_name, approved_cb in unique_models.items():
-            model_matched = (approved_cb == pdf_cb_first) or (approved_cb == pdf_cb_second)
-            audit_findings.append({
-                "category": "Affordability / Offers",
-                "type": f"{model_name} Cashback in T&C",
-                "found": f"{format_inr(approved_cb)} Cashback Verified" if model_matched else f"Cashback Mismatch in T&C",
-                "expected": f"{format_inr(approved_cb)} Cashback (from {excel_filename})",
-                "status": "pass" if model_matched else "fail"
-            })
+    for model_name, approved_cb in unique_models.items():
+        cb_num = approved_cb
+        cb_str = str(cb_num)
+        cb_fmt = f"{cb_num:,}"
+        model_matched = (cb_num in pdf_numeric_prices) or (cb_str in normalized_full_text) or (cb_fmt in normalized_full_text)
+        
+        audit_findings.append({
+            "category": "Affordability / Offers",
+            "type": f"{model_name} Cashback in T&C",
+            "found": f"{format_inr(approved_cb)} Cashback Verified" if model_matched else f"Cashback Mismatch in T&C",
+            "expected": f"{format_inr(approved_cb)} Cashback (from {excel_filename})",
+            "status": "pass" if model_matched else "fail"
+        })
 
     # 4. TERMS & CONDITIONS
     has_reseller_notice = check_statutory_notice(normalized_full_text)
