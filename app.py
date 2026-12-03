@@ -109,18 +109,14 @@ def parse_master_data(excel_files, word_files):
                     raw_details = normalize(get_val(details_idx))
 
                     if num_mrp and raw_details:
-                        # Extract cashback and discounts
                         cb_val = extract_numeric(get_val(cb_non_emi))
                         if not cb_val:
                             cb_val = extract_numeric(get_val(cb_emi))
 
-                        # Extract loan installment (ignoring small indices like 21 or 24 tenor counts)
                         raw_loan = extract_numeric(get_val(loan_idx))
                         loan_val = raw_loan if (raw_loan and raw_loan >= 100) else None
 
-                        # Dynamic Effective Price:
-                        # 1. From explicit column in Excel if given
-                        # 2. Or calculated automatically: MRP - Cashback
+                        # Dynamic Effective Price Calculation
                         eff_val = extract_numeric(get_val(eff_idx))
                         if not eff_val and cb_val and num_mrp > cb_val:
                             eff_val = num_mrp - cb_val
@@ -192,13 +188,9 @@ def extract_generic_base_model(details):
     Extracts the clean model title from the Excel row by stripping storage, finishes, and specs.
     """
     d = details.strip()
-    # Strip color/finish
     d = re.sub(r'[\s\-]+(silver|blue|pink|yellow|midnight|starlight|space grey|space black|black|white|gold|natural|teal|ultramarine|star|night sky|desert titanium|natural titanium|white titanium|black titanium).*', '', d, flags=re.I)
-    # Strip capacity
     d = re.sub(r'\s*\b\d+\s*(?:gb|tb)\b.*', '', d, flags=re.I)
-    # Strip connectivity
     d = re.sub(r'\s*\b(wi-fi\s*\+\s*cellular|wi-fi|cellular)\b.*', '', d, flags=re.I)
-    # Strip glass types
     d = re.sub(r'\s*\b(standard glass|nano-texture glass|nano-texture|standard)\b.*', '', d, flags=re.I)
     return d.strip()
 
@@ -234,7 +226,6 @@ def check_excel_product_on_pdf(item, pdf_text_lower, pdf_filename=""):
     if base_model and len(base_model) > 2:
         escaped_base = re.escape(base_model.lower()).replace(r'\(', r'[\(\s]*').replace(r'\)', r'[\)\s]*')
         
-        # If the base model doesn't specify Pro, Plus, or Max, ensure it doesn't falsely match Pro/Plus/Max variants
         if not any(sub in base_model.lower() for sub in ['pro', 'plus', 'max', 'mini', 'air', 'ultra']):
             pat = r'(?:\b|^)' + escaped_base + r'\b(?!\s*(?:pro|plus|max|mini|air))'
         else:
@@ -330,7 +321,17 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     "expected": f"Not found in currently uploaded Excel database ({excel_filename})",
                     "status": "fail"
                 })
-                for r in page.search_for(str(unapp_price)):
+                # Search both unformatted and comma-formatted variants (e.g. '178900', '178,900', '1,78,900')
+                search_targets = [str(unapp_price), f"{unapp_price:,}"]
+                fmt_inr_bare = format_inr(unapp_price).replace("₹", "").strip()
+                if fmt_inr_bare not in search_targets:
+                    search_targets.append(fmt_inr_bare)
+
+                found_rects = []
+                for st in search_targets:
+                    found_rects.extend(page.search_for(st))
+
+                for r in found_rects:
                     annot = page.add_highlight_annot(r)
                     annot.set_colors(stroke=(1, 0, 0))
                     annot.update()
@@ -491,10 +492,9 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
     # E) Model Cashback Verification in T&C and Banner
     unique_models = {}
     for it in hardware_items_on_ticket:
-        words = it["details"].split()
-        family = words[0] + " " + words[1] if len(words) > 1 else it["details"]
-        if family not in unique_models and it.get("cashback_num"):
-            unique_models[family] = it["cashback_num"]
+        base = extract_generic_base_model(it["details"])
+        if base and base not in unique_models and it.get("cashback_num"):
+            unique_models[base] = it["cashback_num"]
 
     for model_name, approved_cb in unique_models.items():
         cb_num = approved_cb
@@ -542,7 +542,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
         clause_words = [w.lower() for w in re.findall(r'\b[a-zA-Z]{4,}\b', clause)[:6]]
         found = all(w in pdf_text_lower for w in clause_words)
         
-        # Only log verified clauses to the report; skip noisy "Missing or altered wording" entries
         if found:
             audit_findings.append({
                 "category": "Terms & Conditions",
