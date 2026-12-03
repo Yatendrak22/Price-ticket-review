@@ -67,7 +67,6 @@ def parse_master_data(excel_files, word_files):
                 if ws.max_row < 2:
                     continue
 
-                # Harvest every single numeric scalar from this entire sheet as a blanket whitelist
                 for r in ws.iter_rows(min_row=2, values_only=True):
                     for cell in r:
                         if isinstance(cell, (int, float)):
@@ -116,7 +115,6 @@ def parse_master_data(excel_files, word_files):
                         raw_loan = extract_numeric(get_val(loan_idx))
                         loan_val = raw_loan if (raw_loan and raw_loan >= 100) else None
 
-                        # Dynamic Effective Price Calculation
                         eff_val = extract_numeric(get_val(eff_idx))
                         if not eff_val and cb_val and num_mrp > cb_val:
                             eff_val = num_mrp - cb_val
@@ -137,13 +135,11 @@ def parse_master_data(excel_files, word_files):
         except Exception as e:
             print("Notice: Excel parsing notice:", e)
 
-    # Extract terms clauses from uploaded Approved Format files
     terms_clauses = []
     for word_path in word_files:
         if not word_path or not os.path.exists(word_path) or os.path.getsize(word_path) == 0:
             continue
         
-        # 1. PDF template
         try:
             pdoc = fitz.open(word_path, filetype="pdf")
             for page in pdoc:
@@ -157,7 +153,6 @@ def parse_master_data(excel_files, word_files):
         except Exception:
             pass
 
-        # 2. Word document
         try:
             doc = docx.Document(word_path)
             for p in doc.paragraphs:
@@ -169,7 +164,6 @@ def parse_master_data(excel_files, word_files):
         except Exception:
             pass
 
-        # 3. Plain text
         try:
             with open(word_path, 'r', encoding='utf-8', errors='ignore') as f:
                 for line in f.read().split('\n'):
@@ -182,11 +176,6 @@ def parse_master_data(excel_files, word_files):
     return price_db, terms_clauses, ", ".join(excel_names), all_raw_numbers
 
 def extract_generic_base_model(details):
-    """
-    Completely generic base model extractor.
-    Zero hardcoding: works for ANY current or future product (iPhone, iPad, Mac, Watch, etc.).
-    Extracts the clean model title from the Excel row by stripping storage, finishes, and specs.
-    """
     d = details.strip()
     d = re.sub(r'[\s\-]+(silver|blue|pink|yellow|midnight|starlight|space grey|space black|black|white|gold|natural|teal|ultramarine|star|night sky|desert titanium|natural titanium|white titanium|black titanium).*', '', d, flags=re.I)
     d = re.sub(r'\s*\b\d+\s*(?:gb|tb)\b.*', '', d, flags=re.I)
@@ -195,14 +184,8 @@ def extract_generic_base_model(details):
     return d.strip()
 
 def check_excel_product_on_pdf(item, pdf_text_lower, pdf_filename=""):
-    """
-    Determines dynamically if a product from the uploaded Excel exists on this PDF ticket.
-    Zero hardcoded product lists: extracts the base model directly from the Excel row and
-    verifies if that exact model heading is present on the PDF layout.
-    """
     det = item["details"].lower()
 
-    # 1. ACCESSORIES: Check accessory keyword presence directly
     if 'pencil' in det:
         if 'pro' in det and 'pencil pro' in pdf_text_lower:
             return True
@@ -221,7 +204,6 @@ def check_excel_product_on_pdf(item, pdf_text_lower, pdf_filename=""):
     if 'bluetooth keyboard' in det or 'keyboards' in det:
         return 'keyboard' in pdf_text_lower
 
-    # 2. HARDWARE: Dynamic Generic Base Model Matching
     base_model = extract_generic_base_model(item["details"])
     if base_model and len(base_model) > 2:
         escaped_base = re.escape(base_model.lower()).replace(r'\(', r'[\(\s]*').replace(r'\)', r'[\)\s]*')
@@ -235,18 +217,15 @@ def check_excel_product_on_pdf(item, pdf_text_lower, pdf_filename=""):
         if not re.search(pat, combined_scope):
             return False
 
-    # 3. Capacity Verification
     cap_match = re.search(r'\b(\d+gb|\d+tb)\b', det)
     if cap_match:
         cap = cap_match.group(1)
         if not re.search(r'\b' + cap + r'\b', pdf_text_lower):
             return False
 
-    # 4. Connectivity Verification
     if "cellular" in det and "cellular" not in pdf_text_lower:
         return False
 
-    # 5. Glass Type
     if "nano-texture" in det and "nano-texture" not in pdf_text_lower:
         return False
 
@@ -282,7 +261,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
     pdf_text_lower = normalized_full_text.lower()
     audit_findings = []
 
-    # 1. EXTRACT ALL PRICES DISPLAYED IN THE PDF
+    # 1. Extract displayed prices
     pdf_price_matches = re.findall(r'₹\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?)', pdf_full_text)
     pdf_numeric_prices = set(extract_numeric(p) for p in pdf_price_matches if extract_numeric(p))
 
@@ -297,15 +276,11 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
     excel_authorized_cbs = set(item["cashback_num"] for item in price_db if item.get("cashback_num"))
     excel_authorized_loans = set(item["loan_num"] for item in price_db if item.get("loan_num"))
     
-    # Blanket whitelist: every number in the Excel sheet is authorized
     all_authorized_excel_numbers = (
         excel_authorized_mrps | excel_authorized_effs | excel_authorized_cbs | excel_authorized_loans | (all_raw_numbers or set())
     )
 
-    # -----------------------------------------------------------------
-    # BIDIRECTIONAL CHECK 1:
-    # IF A PRODUCT/PRICE IS DISPLAYED IN THE AGENCY PDF BUT MISSING IN EXCEL -> FAIL!
-    # -----------------------------------------------------------------
+    # Check 1: Unauthorized price check
     if price_db:
         unapproved_pdf_prices = [
             p for p in pdf_numeric_prices 
@@ -321,7 +296,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     "expected": f"Not found in currently uploaded Excel database ({excel_filename})",
                     "status": "fail"
                 })
-                # Search both unformatted and comma-formatted variants (e.g. '178900', '178,900', '1,78,900')
                 search_targets = [str(unapp_price), f"{unapp_price:,}"]
                 fmt_inr_bare = format_inr(unapp_price).replace("₹", "").strip()
                 if fmt_inr_bare not in search_targets:
@@ -338,17 +312,12 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     note = page.add_text_annot(r.top_right, f"UNAUTHORIZED PRODUCT / PRICE: {format_inr(unapp_price)} is not approved in {excel_filename}.")
                     note.update()
 
-    # -----------------------------------------------------------------
-    # BIDIRECTIONAL CHECK 2:
-    # PRODUCT PRICE VERIFICATION
-    # Compares against both gross MRP and auto-calculated Net Effective Price
-    # -----------------------------------------------------------------
+    # Check 2: Table Product Price Verification
     matched_products_on_ticket = [
         item for item in price_db 
         if check_excel_product_on_pdf(item, pdf_text_lower, original_filename)
     ]
 
-    # Group by product model & capacity (e.g. collapse multiple colors with identical prices)
     configs = {}
     for item in matched_products_on_ticket:
         clean_title = re.sub(r'[\s\-]+(silver|blue|pink|yellow|midnight|starlight|space grey|space black|black|white|gold|natural|teal|ultramarine).*', '', item["details"], flags=re.IGNORECASE).strip()
@@ -360,7 +329,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
         allowed_mrps = [it["mrp_num"] for it in items_group if it.get("mrp_num")]
         allowed_effs = [it["effective_num"] for it in items_group if it.get("effective_num")]
         
-        # Check if either MRP or Net Effective price is present in the PDF
         matched_mrp = next((m for m in allowed_mrps if m in pdf_numeric_prices), None)
         matched_eff = next((e for e in allowed_effs if e in pdf_numeric_prices), None)
 
@@ -401,7 +369,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                 note = page.add_text_annot(r.top_right, f"PRICE ERROR: Expected {expected_str} from {excel_filename}")
                 note.update()
 
-    # Check for unpopulated template placeholders
+    # Placeholder detection
     placeholders = page.search_for("₹000.00") + page.search_for("₹000")
     if placeholders:
         for r in placeholders:
@@ -416,57 +384,62 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             "status": "fail"
         })
 
-    # -----------------------------------------------------------------
-    # BIDIRECTIONAL CHECK 3:
-    # COMPARISON PRICE TICKET TOP-RIGHT HEADER VERIFICATION
-    # In combo tickets (2+ products), the top right corner always shows:
-    # "Starting ₹<Lowest Base Price>* or ₹<Lowest EMI>** p.m."
-    # The system dynamically finds the lowest base model from uploaded Excel.
-    # -----------------------------------------------------------------
+    # Check 3: Per-Model Card Starting Offer Price Validation (Ensures Duo top-right is validated)
     hardware_items_on_ticket = [
         it for it in matched_products_on_ticket 
         if not any(acc in it["details"].lower() for acc in ["pencil", "keyboard", "folio", "case", "adapter", "mouse", "trackpad", "airtag"])
     ]
 
-    exp_starting_price = None
-    lowest_model_name = ""
-    lowest_model_item = None
+    model_groups = {}
+    for it in hardware_items_on_ticket:
+        base = extract_generic_base_model(it["details"])
+        if base:
+            if base not in model_groups:
+                model_groups[base] = []
+            model_groups[base].append(it)
 
-    if hardware_items_on_ticket:
-        for it in hardware_items_on_ticket:
+    for model_name, items_list in model_groups.items():
+        for it in items_list:
             cb = it.get("cashback_num") or 0
             eff = it.get("effective_num") or (it["mrp_num"] - cb)
             it["computed_effective"] = eff
 
-        lowest_model_item = min(hardware_items_on_ticket, key=lambda x: x["computed_effective"])
-        exp_starting_price = lowest_model_item["computed_effective"]
-        lowest_model_name = re.sub(r'[\s\-]+(silver|blue|pink|yellow|midnight|starlight|space grey|space black|black|white).*', '', lowest_model_item["details"], flags=re.IGNORECASE).strip()
+        base_item = min(items_list, key=lambda x: x["computed_effective"])
+        model_exp_eff = base_item["computed_effective"]
+        model_exp_mrp = base_item["mrp_num"]
 
-    # C) Starting effective price check (Top Right Header)
-    starting_match = re.search(r'starting\s*₹?\s*(\d[\d,]*)\*?', normalized_full_text, re.IGNORECASE)
-    if starting_match and exp_starting_price:
-        pdf_starting_price = extract_numeric(starting_match.group(1))
-        start_matched = (pdf_starting_price == exp_starting_price)
+        escaped_model = re.escape(model_name.lower()).replace(r'\(', r'[\(\s]*').replace(r'\)', r'[\)\s]*')
+        card_start_match = re.search(escaped_model + r'(?:[^\n₹]{0,60})?(?:starting\s*)?₹\s*([0-9,]+)\*?', normalized_full_text, re.IGNORECASE)
 
-        audit_findings.append({
-            "category": "Affordability / Offers",
-            "type": f"Top-Right Starting Price ({lowest_model_name})",
-            "found": f"Starting {format_inr(pdf_starting_price)}*",
-            "expected": f"Starting {format_inr(exp_starting_price)}* (Base model: {lowest_model_name} from {excel_filename})",
-            "status": "pass" if start_matched else "fail"
-        })
-        if not start_matched:
-            for r in page.search_for(starting_match.group(0)):
-                annot = page.add_highlight_annot(r)
-                annot.set_colors(stroke=(1, 0, 0))
-                annot.update()
-                note = page.add_text_annot(
-                    r.top_right, 
-                    f"TOP-RIGHT HEADER ERROR: Stated Starting price is {format_inr(pdf_starting_price)}, but the lowest base model on this ticket is {lowest_model_name} with effective price {format_inr(exp_starting_price)} (MRP {format_inr(lowest_model_item['mrp_num'])} minus {format_inr(lowest_model_item.get('cashback_num') or 0)} Cashback)."
-                )
-                note.update()
+        if card_start_match:
+            pdf_card_start_price = extract_numeric(card_start_match.group(1))
+            card_start_matched = (pdf_card_start_price == model_exp_eff) or (pdf_card_start_price == model_exp_mrp)
 
-    # D) Starting No-Cost EMI check (Top Right Header)
+            audit_findings.append({
+                "category": "Affordability / Offers",
+                "type": f"{model_name} Starting Offer Price",
+                "found": f"{format_inr(pdf_card_start_price)}*",
+                "expected": f"{format_inr(model_exp_eff)}* (Base MRP {format_inr(model_exp_mrp)} minus {format_inr(base_item.get('cashback_num') or 0)} Cashback)",
+                "status": "pass" if card_start_matched else "fail"
+            })
+
+            if not card_start_matched:
+                price_str_to_search = f"{pdf_card_start_price:,}"
+                rects_to_mark = page.search_for(price_str_to_search)
+                if not rects_to_mark:
+                    rects_to_mark = page.search_for(str(pdf_card_start_price))
+
+                for r in rects_to_mark:
+                    annot = page.add_highlight_annot(r)
+                    annot.set_colors(stroke=(1, 0, 0))
+                    annot.update()
+                    note = page.add_text_annot(
+                        r.top_right,
+                        f"STARTING PRICE MISMATCH [{model_name}]: Found {format_inr(pdf_card_start_price)}*, but Excel mandates {format_inr(model_exp_eff)}* (MRP {format_inr(model_exp_mrp)} minus {format_inr(base_item.get('cashback_num') or 0)} Cashback from {excel_filename})."
+                    )
+                    note.update()
+
+    # Check 4: Starting EMI
     emi_match = re.search(r'or\s*₹?\s*(\d[\d,]*)\*?\*?\s*p\.m\.', normalized_full_text, re.IGNORECASE)
     if emi_match and hardware_items_on_ticket:
         pdf_emi = extract_numeric(emi_match.group(1))
@@ -489,7 +462,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     note = page.add_text_annot(r.top_right, f"TOP-RIGHT EMI ERROR: Stated {format_inr(pdf_emi)} p.m., but lowest EMI from Excel is {format_inr(exp_emi)} p.m.")
                     note.update()
 
-    # E) Model Cashback Verification in T&C and Banner
+    # Check 5: Cashback
     unique_models = {}
     for it in hardware_items_on_ticket:
         base = extract_generic_base_model(it["details"])
@@ -510,7 +483,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             "status": "pass" if model_matched else "fail"
         })
 
-    # 4. TERMS & CONDITIONS
+    # Terms & Conditions Notices
     has_reseller_notice = check_statutory_notice(normalized_full_text)
     statutory_text = "Resellers are free to set their own prices below MRP."
     audit_findings.append({
@@ -615,7 +588,6 @@ def process_ticket():
 
         session_id = str(uuid.uuid4())[:8]
 
-        # Save Excel files uploaded for THIS request
         saved_excel_paths = []
         for ef in excel_files:
             if ef and ef.filename:
@@ -623,7 +595,6 @@ def process_ticket():
                 ef.save(path)
                 saved_excel_paths.append(path)
 
-        # Save Word/PDF Approved Format files uploaded for THIS request
         saved_word_paths = []
         for wf in word_files:
             if wf and wf.filename:
@@ -631,14 +602,12 @@ def process_ticket():
                 wf.save(path)
                 saved_word_paths.append(path)
 
-        # Enforce that validation requires an Excel sheet in THIS run
         if not saved_excel_paths:
             return jsonify({
                 "success": False,
                 "error": "No Excel master sheet was provided in this submission. Please select or drag your active Excel file to ensure validation runs strictly against current data."
             }), 200
 
-        # Parse master data purely from currently uploaded files
         price_db, terms_clauses, active_excel_name, all_raw_numbers = parse_master_data(saved_excel_paths, saved_word_paths)
 
         results = []
@@ -809,13 +778,6 @@ def handle_preflight():
         res.headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS'
         res.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Requested-With, Accept'
         return res
-
-@app.after_request
-def add_cors_headers(response):
-    response.headers['Access-Control-Allow-Origin'] = '*'
-    response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS'
-    response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Requested-With, Accept'
-    return response
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5050))
