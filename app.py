@@ -70,7 +70,6 @@ def parse_master_data(excel_files, word_files):
                 if ws.max_row < 2:
                     continue
 
-                # Harvest every single numeric scalar from this entire sheet as a blanket whitelist
                 for r in ws.iter_rows(min_row=2, values_only=True):
                     for cell in r:
                         if isinstance(cell, (int, float)):
@@ -136,13 +135,10 @@ def parse_master_data(excel_files, word_files):
         except Exception as e:
             print("Notice: Excel parsing notice:", e)
 
-    # Extract terms clauses from uploaded Approved Format files
     terms_clauses = []
     for word_path in word_files:
         if not word_path or not os.path.exists(word_path) or os.path.getsize(word_path) == 0:
             continue
-        
-        # 1. PDF template
         try:
             pdoc = fitz.open(word_path, filetype="pdf")
             for page in pdoc:
@@ -156,7 +152,6 @@ def parse_master_data(excel_files, word_files):
         except Exception:
             pass
 
-        # 2. Word document
         try:
             doc = docx.Document(word_path)
             for p in doc.paragraphs:
@@ -168,7 +163,6 @@ def parse_master_data(excel_files, word_files):
         except Exception:
             pass
 
-        # 3. Plain text
         try:
             with open(word_path, 'r', encoding='utf-8', errors='ignore') as f:
                 for line in f.read().split('\n'):
@@ -181,50 +175,36 @@ def parse_master_data(excel_files, word_files):
     return price_db, terms_clauses, ", ".join(excel_names), all_raw_numbers
 
 def extract_generic_base_model(details):
-    """
-    Completely dynamic base model extractor.
-    Zero hardcoded product names: derives the clean model title directly from any row
-    by dynamically stripping capacity specifications, connectivity, glass types, and trailing parentheticals.
-    """
     d = str(details or '').strip()
-    # Strip capacity specifications (e.g. 128GB, 1TB, etc.)
     d = re.sub(r'\s*\b\d+\s*(?:gb|tb)\b.*', '', d, flags=re.I)
-    # Strip connectivity specifications
     d = re.sub(r'\s*\b(wi-fi\s*\+\s*cellular|wi-fi|cellular)\b.*', '', d, flags=re.I)
-    # Strip glass types
     d = re.sub(r'\s*\b(standard glass|nano-texture glass|nano-texture|standard)\b.*', '', d, flags=re.I)
-    # Strip trailing parenthesis or hyphen specs
     d = re.sub(r'\s*[\(\[].*?[\)\]]', '', d)
     d = re.sub(r'\s*-\s*.*', '', d)
     return d.strip()
 
 def check_excel_product_on_pdf(item, pdf_text_lower, pdf_filename=""):
-    """
-    Determines dynamically if a product from the uploaded Excel exists on this PDF ticket.
-    Extracts the base model directly from the row and verifies presence on the PDF layout.
-    """
     det = item["details"].lower()
     base_model = extract_generic_base_model(item["details"])
 
-    if base_model and len(base_model) > 2:
-        escaped_base = re.escape(base_model.lower()).replace(r'\(', r'[\(\s]*').replace(r'\)', r'[\)\s]*')
-        pat = r'(?:\b|^)' + escaped_base + r'(?:\b|$)'
-        combined_scope = f"{pdf_filename} {pdf_text_lower}".lower().replace('-', ' ').replace('_', ' ')
-        if not re.search(pat, combined_scope):
-            return False
+    if not base_model or len(base_model) < 2:
+        return False
 
-    # Capacity Verification (if present in the row)
+    escaped_base = re.escape(base_model.lower()).replace(r'\(', r'[\(\s]*').replace(r'\)', r'[\)\s]*')
+    pat = r'\b' + escaped_base + r'\b'
+    combined_scope = f"{pdf_filename} {pdf_text_lower}".lower().replace('-', ' ').replace('_', ' ')
+    if not re.search(pat, combined_scope):
+        return False
+
     cap_match = re.search(r'\b(\d+gb|\d+tb)\b', det)
     if cap_match:
         cap = cap_match.group(1)
         if not re.search(r'\b' + cap + r'\b', pdf_text_lower):
             return False
 
-    # Connectivity Verification (if present in the row)
     if "cellular" in det and "cellular" not in pdf_text_lower:
         return False
 
-    # Glass Type (if present in the row)
     if "nano-texture" in det and "nano-texture" not in pdf_text_lower:
         return False
 
@@ -260,7 +240,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
     pdf_text_lower = normalized_full_text.lower()
     audit_findings = []
 
-    # 1. Extract all prices displayed in the PDF
     pdf_price_matches = re.findall(r'₹\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?)', pdf_full_text)
     pdf_numeric_prices = set(extract_numeric(p) for p in pdf_price_matches if extract_numeric(p))
 
@@ -279,7 +258,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
         excel_authorized_mrps | excel_authorized_effs | excel_authorized_cbs | excel_authorized_loans | (all_raw_numbers or set())
     )
 
-    # Check 1: Unauthorized price check
     if price_db:
         unapproved_pdf_prices = [
             p for p in pdf_numeric_prices 
@@ -311,7 +289,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     note = page.add_text_annot(r.top_right, f"UNAUTHORIZED PRODUCT / PRICE: {format_inr(unapp_price)} is not approved in {excel_filename}.")
                     note.update()
 
-    # Check 2: Dynamic Product & Price Verification
     matched_products_on_ticket = [
         item for item in price_db 
         if check_excel_product_on_pdf(item, pdf_text_lower, original_filename)
@@ -368,7 +345,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                 note = page.add_text_annot(r.top_right, f"PRICE ERROR: Expected {expected_str} from {excel_filename}")
                 note.update()
 
-    # Check for unpopulated template placeholders
     placeholders = page.search_for("₹000.00") + page.search_for("₹000")
     if placeholders:
         for r in placeholders:
@@ -383,7 +359,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             "status": "fail"
         })
 
-    # Check 3: Per-Model Card Starting Offer Price Validation
     hardware_items_on_ticket = matched_products_on_ticket
 
     exp_starting_price = None
@@ -447,7 +422,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     )
                     note.update()
 
-    # Check 4: Dynamic Per-Card Monthly EMI Validation
     for model_name, items_list in model_groups.items():
         loan_items = [it["loan_num"] for it in items_list if (it.get("loan_num") and it["loan_num"] >= 100)]
         if not loan_items:
@@ -477,12 +451,12 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     note = page.add_text_annot(r.top_right, f"EMI MISMATCH [{model_name}]: Stated {format_inr(pdf_card_emi)} p.m., expected {format_inr(exp_model_emi)} p.m. from {excel_filename}")
                     note.update()
 
-    # Check 5: Dynamic Cashback Verification
     unique_models = {}
     for it in hardware_items_on_ticket:
         base = extract_generic_base_model(it["details"])
         if base and base not in unique_models and it.get("cashback_num"):
-            unique_models[base] = it["cashback_num"]
+            if re.search(r'\b' + re.escape(base.lower()) + r'\b', pdf_text_lower):
+                unique_models[base] = it["cashback_num"]
 
     for model_name, approved_cb in unique_models.items():
         cb_num = approved_cb
@@ -498,7 +472,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             "status": "pass" if model_matched else "fail"
         })
 
-    # Terms & Conditions Statutory Notices
     has_reseller_notice = check_statutory_notice(normalized_full_text)
     statutory_text = "Resellers are free to set their own prices below MRP."
     audit_findings.append({
