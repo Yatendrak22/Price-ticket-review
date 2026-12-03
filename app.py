@@ -48,10 +48,6 @@ def check_statutory_notice(pdf_text):
     return all(tok in clean for tok in tokens)
 
 def parse_master_data(excel_files, word_files):
-    """
-    Dynamically extracts products, prices, cashbacks, and EMIs purely from 
-    whatever Excel file is uploaded in the current request. Zero hardcoding.
-    """
     price_db = []
     excel_names = []
     all_raw_numbers = set()
@@ -91,11 +87,10 @@ def parse_master_data(excel_files, word_files):
                 mpn_idx = find_idx(["mpn", "part number", "sku"])
                 details_idx = find_idx(["product details", "product", "details", "description", "title", "model"])
                 mrp_idx = find_idx(["mrp", "regular price", "price"], avoid_keywords=["effective", "cashback", "emi", "loan", "discount", "offer"])
-                eff_idx = find_idx(["effective price", "cashback effective", "price on card", "price on cards", "offer price", "net price"])
-                loan_idx = find_idx(["24|0", "24 | 0", "price ticket - emi", "ticket - emi", "loans 24|0", "24|0 scheme", "loans", "emi", "loan"], avoid_keywords=["cashback", "credit card", "discount"])
-                cb_non_emi = find_idx(["instant store discount", "discount/dg", "store discount", "discount", "non emi", "cashback"], avoid_keywords=["emi"])
-                cb_emi = find_idx(["cashback: icici bank credit card emi", "emi cashback", "cashback", "bank credit", "card cashback"])
-                scheme_idx = find_idx(["schemes", "scheme"])
+                eff_idx = find_idx(["effective price on cards starting", "effective price", "cashback effective", "price on card", "price on cards", "offer price", "net price"])
+                loan_idx = find_idx(["price ticket - loans", "price ticket - emi", "ticket - emi", "loans 24|0", "24|0 scheme", "loans", "emi", "loan"], avoid_keywords=["cashback", "credit card", "discount"])
+                cb_non_emi = find_idx(["non emi", "instant store discount", "discount/dg", "store discount", "discount"], avoid_keywords=["emi"])
+                cb_emi = find_idx(["card emi", "emi cashback", "bank credit", "card cashback", "cashback"])
 
                 for row in ws.iter_rows(min_row=2, values_only=True):
                     if not any(row):
@@ -108,17 +103,15 @@ def parse_master_data(excel_files, word_files):
                     raw_details = normalize(get_val(details_idx))
 
                     if num_mrp and raw_details:
-                        cb_val = extract_numeric(get_val(cb_non_emi))
-                        if not cb_val:
-                            cb_val = extract_numeric(get_val(cb_emi))
+                        cb_val_emi = extract_numeric(get_val(cb_emi)) or 0
+                        cb_val_non = extract_numeric(get_val(cb_non_emi)) or 0
+                        cb_val = max(cb_val_emi, cb_val_non) if (cb_val_emi or cb_val_non) else None
 
                         raw_loan = extract_numeric(get_val(loan_idx))
                         loan_val = raw_loan if (raw_loan and raw_loan >= 100) else None
 
                         eff_val = extract_numeric(get_val(eff_idx))
                         if not eff_val and cb_val and num_mrp > cb_val:
-                            eff_val = num_mrp - cb_val
-                        elif eff_val is None and cb_val and num_mrp > cb_val:
                             eff_val = num_mrp - cb_val
 
                         item = {
@@ -139,7 +132,6 @@ def parse_master_data(excel_files, word_files):
     for word_path in word_files:
         if not word_path or not os.path.exists(word_path) or os.path.getsize(word_path) == 0:
             continue
-        
         try:
             pdoc = fitz.open(word_path, filetype="pdf")
             for page in pdoc:
@@ -261,7 +253,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
     pdf_text_lower = normalized_full_text.lower()
     audit_findings = []
 
-    # 1. Extract displayed prices
     pdf_price_matches = re.findall(r'₹\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?)', pdf_full_text)
     pdf_numeric_prices = set(extract_numeric(p) for p in pdf_price_matches if extract_numeric(p))
 
@@ -280,7 +271,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
         excel_authorized_mrps | excel_authorized_effs | excel_authorized_cbs | excel_authorized_loans | (all_raw_numbers or set())
     )
 
-    # Check 1: Unauthorized price check
     if price_db:
         unapproved_pdf_prices = [
             p for p in pdf_numeric_prices 
@@ -312,7 +302,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     note = page.add_text_annot(r.top_right, f"UNAUTHORIZED PRODUCT / PRICE: {format_inr(unapp_price)} is not approved in {excel_filename}.")
                     note.update()
 
-    # Check 2: Table Product Price Verification
     matched_products_on_ticket = [
         item for item in price_db 
         if check_excel_product_on_pdf(item, pdf_text_lower, original_filename)
@@ -369,7 +358,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                 note = page.add_text_annot(r.top_right, f"PRICE ERROR: Expected {expected_str} from {excel_filename}")
                 note.update()
 
-    # Placeholder detection
     placeholders = page.search_for("₹000.00") + page.search_for("₹000")
     if placeholders:
         for r in placeholders:
@@ -384,7 +372,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             "status": "fail"
         })
 
-    # Check 3: Per-Model Card Starting Offer Price Validation (Ensures Duo top-right is validated)
     hardware_items_on_ticket = [
         it for it in matched_products_on_ticket 
         if not any(acc in it["details"].lower() for acc in ["pencil", "keyboard", "folio", "case", "adapter", "mouse", "trackpad", "airtag"])
@@ -425,9 +412,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
 
             if not card_start_matched:
                 price_str_to_search = f"{pdf_card_start_price:,}"
-                rects_to_mark = page.search_for(price_str_to_search)
-                if not rects_to_mark:
-                    rects_to_mark = page.search_for(str(pdf_card_start_price))
+                rects_to_mark = page.search_for(price_str_to_search) or page.search_for(str(pdf_card_start_price))
 
                 for r in rects_to_mark:
                     annot = page.add_highlight_annot(r)
@@ -439,30 +424,35 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     )
                     note.update()
 
-    # Check 4: Starting EMI
-    emi_match = re.search(r'or\s*₹?\s*(\d[\d,]*)\*?\*?\s*p\.m\.', normalized_full_text, re.IGNORECASE)
-    if emi_match and hardware_items_on_ticket:
-        pdf_emi = extract_numeric(emi_match.group(1))
-        loan_items = [it["loan_num"] for it in hardware_items_on_ticket if (it.get("loan_num") and it["loan_num"] >= 100)]
-        if loan_items:
-            exp_emi = min(loan_items)
-            emi_matched = (pdf_emi == exp_emi)
+    for model_name, items_list in model_groups.items():
+        loan_items = [it["loan_num"] for it in items_list if (it.get("loan_num") and it["loan_num"] >= 100)]
+        if not loan_items:
+            continue
+        exp_model_emi = min(loan_items)
+
+        escaped_model = re.escape(model_name.lower()).replace(r'\(', r'[\(\s]*').replace(r'\)', r'[\)\s]*')
+        card_emi_match = re.search(escaped_model + r'(?:[^\n₹]{0,60})?or\s*₹?\s*(\d[\d,]*)\*?\*?\s*p\.m\.', normalized_full_text, re.IGNORECASE)
+
+        if card_emi_match:
+            pdf_card_emi = extract_numeric(card_emi_match.group(1))
+            emi_matched = (pdf_card_emi == exp_model_emi)
             audit_findings.append({
                 "category": "Affordability / Offers",
-                "type": "Top-Right Starting Monthly EMI",
-                "found": f"{format_inr(pdf_emi)} p.m.",
-                "expected": f"{format_inr(exp_emi)} p.m. (Lowest EMI on ticket from {excel_filename})",
+                "type": f"{model_name} Monthly EMI",
+                "found": f"{format_inr(pdf_card_emi)} p.m.",
+                "expected": f"{format_inr(exp_model_emi)} p.m. (Lowest EMI from {excel_filename})",
                 "status": "pass" if emi_matched else "fail"
             })
             if not emi_matched:
-                for r in page.search_for(emi_match.group(0)):
+                price_str = f"{pdf_card_emi:,}"
+                rects = page.search_for(price_str) or page.search_for(str(pdf_card_emi))
+                for r in rects:
                     annot = page.add_highlight_annot(r)
                     annot.set_colors(stroke=(1, 0, 0))
                     annot.update()
-                    note = page.add_text_annot(r.top_right, f"TOP-RIGHT EMI ERROR: Stated {format_inr(pdf_emi)} p.m., but lowest EMI from Excel is {format_inr(exp_emi)} p.m.")
+                    note = page.add_text_annot(r.top_right, f"EMI MISMATCH [{model_name}]: Stated {format_inr(pdf_card_emi)} p.m., expected {format_inr(exp_model_emi)} p.m. from {excel_filename}")
                     note.update()
 
-    # Check 5: Cashback
     unique_models = {}
     for it in hardware_items_on_ticket:
         base = extract_generic_base_model(it["details"])
@@ -483,7 +473,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             "status": "pass" if model_matched else "fail"
         })
 
-    # Terms & Conditions Notices
     has_reseller_notice = check_statutory_notice(normalized_full_text)
     statutory_text = "Resellers are free to set their own prices below MRP."
     audit_findings.append({
@@ -778,6 +767,13 @@ def handle_preflight():
         res.headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS'
         res.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Requested-With, Accept'
         return res
+
+@app.after_request
+def add_cors_headers(response):
+    response.headers['Access-Control-Allow-Origin'] = '*'
+    response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS'
+    response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Requested-With, Accept'
+    return response
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5050))
