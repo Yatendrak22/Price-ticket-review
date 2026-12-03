@@ -240,6 +240,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
     pdf_text_lower = normalized_full_text.lower()
     audit_findings = []
 
+    # 1. Extract all prices displayed in the PDF
     pdf_price_matches = re.findall(r'₹\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?)', pdf_full_text)
     pdf_numeric_prices = set(extract_numeric(p) for p in pdf_price_matches if extract_numeric(p))
 
@@ -451,6 +452,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     note = page.add_text_annot(r.top_right, f"EMI MISMATCH [{model_name}]: Stated {format_inr(pdf_card_emi)} p.m., expected {format_inr(exp_model_emi)} p.m. from {excel_filename}")
                     note.update()
 
+    # E) Model Cashback & Promotional Banner Verification (Strict Layout Scoping)
     unique_models = {}
     for it in hardware_items_on_ticket:
         base = extract_generic_base_model(it["details"])
@@ -466,12 +468,49 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
         
         audit_findings.append({
             "category": "Affordability / Offers",
-            "type": f"{model_name} Cashback in T&C",
-            "found": f"{format_inr(approved_cb)} Cashback Verified" if model_matched else f"Cashback Mismatch in T&C",
-            "expected": f"{format_inr(approved_cb)} Cashback (from {excel_filename})",
+            "type": f"{model_name} Cashback Compliance",
+            "found": f"{format_inr(approved_cb)} Approved Cashback" if model_matched else f"Cashback Mismatch / Not Found in PDF",
+            "expected": f"{format_inr(approved_cb)} Instant Cashback (from {excel_filename})",
             "status": "pass" if model_matched else "fail"
         })
 
+    # F) Unapproved Promotional Cashback Banner Detection
+    allowed_cashback_amounts = set(it["cashback_num"] for it in hardware_items_on_ticket if it.get("cashback_num"))
+    pdf_cashback_claims = re.findall(r'(?:up\s*to\s*)?₹?\s*([0-9,]+)\*?\s*instant\s*cashback', normalized_full_text, re.IGNORECASE)
+    pdf_cashback_claims += re.findall(r'cashback\s*of\s*₹?\s*([0-9,]+)', normalized_full_text, re.IGNORECASE)
+
+    checked_claims = set()
+    for raw_cb in pdf_cashback_claims:
+        cb_val = extract_numeric(raw_cb)
+        if not cb_val or cb_val in checked_claims or cb_val < 500:
+            continue
+        checked_claims.add(cb_val)
+
+        if allowed_cashback_amounts and cb_val not in allowed_cashback_amounts:
+            exp_cb_str = " / ".join(format_inr(c) for c in sorted(allowed_cashback_amounts))
+            audit_findings.append({
+                "category": "Affordability / Offers",
+                "type": f"Unapproved Cashback Stated (₹{cb_val:,})",
+                "found": f"₹{cb_val:,} Instant Cashback displayed on ticket",
+                "expected": f"Expected {exp_cb_str} for products on this ticket (from {excel_filename})",
+                "status": "fail"
+            })
+            cb_search_targets = [str(cb_val), f"{cb_val:,}", f"₹{cb_val:,}"]
+            found_rects = []
+            for st in cb_search_targets:
+                found_rects.extend(page.search_for(st))
+
+            for r in found_rects:
+                annot = page.add_highlight_annot(r)
+                annot.set_colors(stroke=(1, 0, 0))
+                annot.update()
+                note = page.add_text_annot(
+                    r.top_right,
+                    f"UNAPPROVED CASHBACK: Found {format_inr(cb_val)} instant cashback, but {excel_filename} permits {exp_cb_str} for these models."
+                )
+                note.update()
+
+    # 4. Terms & Conditions
     has_reseller_notice = check_statutory_notice(normalized_full_text)
     statutory_text = "Resellers are free to set their own prices below MRP."
     audit_findings.append({
