@@ -1,6 +1,7 @@
 import os
 import re
 import csv
+import math
 import uuid
 import zipfile
 import traceback
@@ -29,10 +30,19 @@ def normalize(text):
 def extract_numeric(val):
     if val is None:
         return None
-    # Truncate anything from decimal point onwards (compare integer portion only)
-    s = str(val).strip()
-    s_before_decimal = s.split('.')[0]
-    num_str = re.sub(r'[^\d]', '', s_before_decimal)
+    # Standard commercial rounding (e.g. 7912.5 -> 7913)
+    try:
+        if isinstance(val, (int, float)):
+            return int(math.floor(val + 0.5))
+        s_clean = re.sub(r'[^\d.]', '', str(val).strip())
+        if s_clean:
+            f = float(s_clean)
+            return int(math.floor(f + 0.5))
+    except (ValueError, TypeError):
+        pass
+    
+    s = str(val).strip().split('.')[0]
+    num_str = re.sub(r'[^\d]', '', s)
     try:
         return int(num_str) if num_str else None
     except ValueError:
@@ -70,10 +80,11 @@ def parse_master_data(excel_files, word_files):
                 if ws.max_row < 2:
                     continue
 
+                # Harvest every single numeric scalar from this entire sheet as a blanket whitelist
                 for r in ws.iter_rows(min_row=2, values_only=True):
                     for cell in r:
                         if isinstance(cell, (int, float)):
-                            all_raw_numbers.add(int(round(cell)))
+                            all_raw_numbers.add(int(math.floor(cell + 0.5)))
                         elif isinstance(cell, str):
                             num = extract_numeric(cell)
                             if num:
@@ -98,6 +109,7 @@ def parse_master_data(excel_files, word_files):
                 loan_idx = find_idx(["price ticket - loans", "price ticket - emi", "ticket - emi", "loans 24|0", "24|0 scheme", "loans", "emi", "loan"], avoid_keywords=["cashback", "credit card", "discount"])
                 cb_non_emi = find_idx(["non emi", "instant store discount", "discount/dg", "store discount", "discount"], avoid_keywords=["emi"])
                 cb_emi = find_idx(["card emi", "emi cashback", "bank credit", "card cashback", "cashback"])
+                scheme_idx = find_idx(["schemes", "scheme"])
 
                 for row in ws.iter_rows(min_row=2, values_only=True):
                     if not any(row):
@@ -110,13 +122,16 @@ def parse_master_data(excel_files, word_files):
                     raw_details = normalize(get_val(details_idx))
 
                     if num_mrp and raw_details:
+                        # Extract cashback and discounts
                         cb_val_emi = extract_numeric(get_val(cb_emi)) or 0
                         cb_val_non = extract_numeric(get_val(cb_non_emi)) or 0
                         cb_val = max(cb_val_emi, cb_val_non) if (cb_val_emi or cb_val_non) else None
 
+                        # Extract loan installment
                         raw_loan = extract_numeric(get_val(loan_idx))
                         loan_val = raw_loan if (raw_loan and raw_loan >= 100) else None
 
+                        # Dynamic Effective Price
                         eff_val = extract_numeric(get_val(eff_idx))
                         if not eff_val and cb_val and num_mrp > cb_val:
                             eff_val = num_mrp - cb_val
@@ -135,10 +150,13 @@ def parse_master_data(excel_files, word_files):
         except Exception as e:
             print("Notice: Excel parsing notice:", e)
 
+    # Extract terms clauses from uploaded Approved Format files
     terms_clauses = []
     for word_path in word_files:
         if not word_path or not os.path.exists(word_path) or os.path.getsize(word_path) == 0:
             continue
+        
+        # 1. PDF template
         try:
             pdoc = fitz.open(word_path, filetype="pdf")
             for page in pdoc:
@@ -152,6 +170,7 @@ def parse_master_data(excel_files, word_files):
         except Exception:
             pass
 
+        # 2. Word document
         try:
             doc = docx.Document(word_path)
             for p in doc.paragraphs:
@@ -163,6 +182,7 @@ def parse_master_data(excel_files, word_files):
         except Exception:
             pass
 
+        # 3. Plain text
         try:
             with open(word_path, 'r', encoding='utf-8', errors='ignore') as f:
                 for line in f.read().split('\n'):
@@ -175,6 +195,11 @@ def parse_master_data(excel_files, word_files):
     return price_db, terms_clauses, ", ".join(excel_names), all_raw_numbers
 
 def extract_generic_base_model(details):
+    """
+    Completely dynamic base model extractor.
+    Zero hardcoded product names: derives the clean model title directly from any row
+    by dynamically stripping capacity specifications, connectivity, glass types, and trailing parentheticals.
+    """
     d = str(details or '').strip()
     d = re.sub(r'\s*\b\d+\s*(?:gb|tb)\b.*', '', d, flags=re.I)
     d = re.sub(r'\s*\b(wi-fi\s*\+\s*cellular|wi-fi|cellular)\b.*', '', d, flags=re.I)
@@ -184,6 +209,12 @@ def extract_generic_base_model(details):
     return d.strip()
 
 def check_excel_product_on_pdf(item, pdf_text_lower, pdf_filename=""):
+    """
+    Determines dynamically if a product from the uploaded Excel exists on this PDF ticket.
+    Extracts the base model directly from the row and verifies presence on the PDF layout.
+    Crucially: checks for exact word boundaries so 'iPhone' does not match 'iPhone Duo',
+    nor does a standalone ticket match unfeatured products.
+    """
     det = item["details"].lower()
     base_model = extract_generic_base_model(item["details"])
 
@@ -196,21 +227,24 @@ def check_excel_product_on_pdf(item, pdf_text_lower, pdf_filename=""):
     if not re.search(pat, combined_scope):
         return False
 
+    # Capacity Verification (if present in the row)
     cap_match = re.search(r'\b(\d+gb|\d+tb)\b', det)
     if cap_match:
         cap = cap_match.group(1)
         if not re.search(r'\b' + cap + r'\b', pdf_text_lower):
             return False
 
+    # Connectivity Verification (if present in the row)
     if "cellular" in det and "cellular" not in pdf_text_lower:
         return False
 
+    # Glass Type (if present in the row)
     if "nano-texture" in det and "nano-texture" not in pdf_text_lower:
         return False
 
     return True
 
-def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel_filename, all_raw_numbers, session_id):
+def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel_filename, all_raw_numbers, session_id, approved_template_names=None):
     safe_base = os.path.splitext(os.path.basename(original_filename))[0]
     safe_base = re.sub(r'[^a-zA-Z0-9_\- ]', '_', safe_base)
 
@@ -231,16 +265,60 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             "error": "0 pages found in PDF",
             "passed": 0,
             "failed": 1,
-            "findings": []
+            "findings": [{
+                "category": "File Format Compliance",
+                "type": "Corrupt or Empty PDF",
+                "found": "0 pages found",
+                "expected": "1 page printable A6 Horizontal PDF",
+                "status": "fail"
+            }]
         }
 
+    audit_findings = []
+
+    # 0. A6 HORIZONTAL GEOMETRY & PAGE COUNT VALIDATION
+    if len(doc) != 1:
+        audit_findings.append({
+            "category": "Layout Specification",
+            "type": "Page Count Compliance",
+            "found": f"{len(doc)} pages in file",
+            "expected": "Exactly 1 page per price ticket",
+            "status": "fail"
+        })
+
     page = doc[0]
+    rect = page.rect
+    is_landscape = rect.width > rect.height
+    is_a6 = (400 <= rect.width <= 440) and (280 <= rect.height <= 320)
+    
+    audit_findings.append({
+        "category": "Layout Specification",
+        "type": "A6 Horizontal Dimension (Landscape)",
+        "found": f"{int(round(rect.width))}×{int(round(rect.height))} pt ({'Landscape' if is_landscape else 'Portrait'})",
+        "expected": "420×298 pt Landscape (148×105 mm A6)",
+        "status": "pass" if (is_landscape and is_a6) else "fail"
+    })
+
+    # 0.1 APPROVED FORMAT TEMPLATE ALIGNMENT
+    if approved_template_names:
+        pdf_model = extract_generic_base_model(original_filename)
+        for t_name in approved_template_names:
+            tpl_model = extract_generic_base_model(t_name)
+            if pdf_model and tpl_model:
+                matched = (pdf_model.lower() in tpl_model.lower() or tpl_model.lower() in pdf_model.lower())
+                audit_findings.append({
+                    "category": "Template Matching",
+                    "type": f"Approved Format Model Alignment",
+                    "found": f"Template: {tpl_model}",
+                    "expected": f"Template matching ticket ({pdf_model})",
+                    "status": "pass" if matched else "fail"
+                })
+
     pdf_full_text = page.get_text("text")
     normalized_full_text = normalize(pdf_full_text)
     pdf_text_lower = normalized_full_text.lower()
-    audit_findings = []
 
-    # 1. Extract all prices displayed in the PDF
+    # 1. EXTRACT ALL PRICES DISPLAYED IN THE PDF
     pdf_price_matches = re.findall(r'₹\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?)', pdf_full_text)
     pdf_numeric_prices = set(extract_numeric(p) for p in pdf_price_matches if extract_numeric(p))
 
@@ -255,10 +333,15 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
     excel_authorized_cbs = set(item["cashback_num"] for item in price_db if item.get("cashback_num"))
     excel_authorized_loans = set(item["loan_num"] for item in price_db if item.get("loan_num"))
     
+    # Blanket whitelist: every number in the Excel sheet is authorized
     all_authorized_excel_numbers = (
         excel_authorized_mrps | excel_authorized_effs | excel_authorized_cbs | excel_authorized_loans | (all_raw_numbers or set())
     )
 
+    # -----------------------------------------------------------------
+    # BIDIRECTIONAL CHECK 1:
+    # IF A PRODUCT/PRICE IS DISPLAYED IN THE AGENCY PDF BUT MISSING IN EXCEL -> FAIL!
+    # -----------------------------------------------------------------
     if price_db:
         unapproved_pdf_prices = [
             p for p in pdf_numeric_prices 
@@ -274,6 +357,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     "expected": f"Not found in currently uploaded Excel database ({excel_filename})",
                     "status": "fail"
                 })
+                # Search both unformatted and comma-formatted variants
                 search_targets = [str(unapp_price), f"{unapp_price:,}"]
                 fmt_inr_bare = format_inr(unapp_price).replace("₹", "").strip()
                 if fmt_inr_bare not in search_targets:
@@ -290,6 +374,11 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     note = page.add_text_annot(r.top_right, f"UNAUTHORIZED PRODUCT / PRICE: {format_inr(unapp_price)} is not approved in {excel_filename}.")
                     note.update()
 
+    # -----------------------------------------------------------------
+    # BIDIRECTIONAL CHECK 2:
+    # DYNAMIC PRODUCT & PRICE VERIFICATION
+    # Compares against both gross MRP and auto-calculated Net Effective Price
+    # -----------------------------------------------------------------
     matched_products_on_ticket = [
         item for item in price_db 
         if check_excel_product_on_pdf(item, pdf_text_lower, original_filename)
@@ -346,6 +435,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                 note = page.add_text_annot(r.top_right, f"PRICE ERROR: Expected {expected_str} from {excel_filename}")
                 note.update()
 
+    # Check for unpopulated template placeholders
     placeholders = page.search_for("₹000.00") + page.search_for("₹000")
     if placeholders:
         for r in placeholders:
@@ -360,6 +450,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             "status": "fail"
         })
 
+    # Check 3: Per-Model Card Starting Offer Price Validation
     hardware_items_on_ticket = matched_products_on_ticket
 
     exp_starting_price = None
@@ -423,6 +514,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     )
                     note.update()
 
+    # Check 4: Dynamic Per-Card Monthly EMI Validation
     for model_name, items_list in model_groups.items():
         loan_items = [it["loan_num"] for it in items_list if (it.get("loan_num") and it["loan_num"] >= 100)]
         if not loan_items:
@@ -636,19 +728,34 @@ def process_ticket():
         all_redlined_paths = []
         all_corrected_paths = []
 
+        approved_template_names = [os.path.basename(p) for p in saved_word_paths]
+
         for pf in pdf_files:
             if not pf or not pf.filename:
                 continue
             orig_name = os.path.basename(pf.filename)
-            if not orig_name.lower().endswith('.pdf') and not pf.mimetype.endswith('pdf'):
-                if '.' in orig_name and not orig_name.lower().endswith(('.pdf', '.tmp')):
-                    continue
-                orig_name += '.pdf'
+
+            # File extension enforcement: Reject non-PDF files in Agency PDF slot
+            if not orig_name.lower().endswith('.pdf') and not getattr(pf, 'mimetype', '').endswith('pdf'):
+                results.append({
+                    "filename": orig_name,
+                    "passed": 0,
+                    "failed": 1,
+                    "status": "REJECTED",
+                    "findings": [{
+                        "category": "File Format Compliance",
+                        "type": "Invalid File Extension",
+                        "found": os.path.splitext(orig_name)[1] or "Unknown extension",
+                        "expected": ".pdf (A6 Horizontal PDF)",
+                        "status": "fail"
+                    }]
+                })
+                continue
 
             local_path = os.path.join(app.config['UPLOAD_FOLDER'], f"{session_id}_{orig_name}")
             pf.save(local_path)
 
-            file_result = audit_single_pdf(local_path, orig_name, price_db, terms_clauses, active_excel_name, all_raw_numbers, session_id)
+            file_result = audit_single_pdf(local_path, orig_name, price_db, terms_clauses, active_excel_name, all_raw_numbers, session_id, approved_template_names=approved_template_names)
             results.append(file_result)
 
             if "file_paths" in file_result:
