@@ -30,7 +30,6 @@ def normalize(text):
 def extract_numeric(val):
     if val is None:
         return None
-    # Standard commercial rounding (e.g. 7912.5 -> 7913)
     try:
         if isinstance(val, (int, float)):
             return int(math.floor(val + 0.5))
@@ -61,10 +60,6 @@ def check_statutory_notice(pdf_text):
     return all(tok in clean for tok in tokens)
 
 def parse_master_data(excel_files, word_files):
-    """
-    Dynamically extracts products, prices, cashbacks, and EMIs purely from 
-    whatever Excel file is uploaded in the current request. Zero hardcoding.
-    """
     price_db = []
     excel_names = []
     all_raw_numbers = set()
@@ -108,7 +103,6 @@ def parse_master_data(excel_files, word_files):
                 loan_idx = find_idx(["price ticket - loans", "price ticket - emi", "ticket - emi", "loans 24|0", "24|0 scheme", "loans", "emi", "loan"], avoid_keywords=["cashback", "credit card", "discount"])
                 cb_non_emi = find_idx(["non emi", "instant store discount", "discount/dg", "store discount", "discount"], avoid_keywords=["emi"])
                 cb_emi = find_idx(["card emi", "emi cashback", "bank credit", "card cashback", "cashback"])
-                scheme_idx = find_idx(["schemes", "scheme"])
 
                 for row in ws.iter_rows(min_row=2, values_only=True):
                     if not any(row):
@@ -253,7 +247,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
 
     audit_findings = []
 
-    # 0. A6 HORIZONTAL GEOMETRY & PAGE COUNT VALIDATION
     if len(doc) != 1:
         audit_findings.append({
             "category": "Layout Specification",
@@ -276,7 +269,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
         "status": "pass" if (is_landscape and is_a6) else "fail"
     })
 
-    # 0.1 APPROVED FORMAT TEMPLATE ALIGNMENT
     if approved_template_names:
         pdf_model = extract_generic_base_model(original_filename)
         for t_name in approved_template_names:
@@ -295,7 +287,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
     normalized_full_text = normalize(pdf_full_text)
     pdf_text_lower = normalized_full_text.lower()
 
-    # 1. Extract all prices displayed in the PDF
     pdf_price_matches = re.findall(r'₹\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?)', pdf_full_text)
     pdf_numeric_prices = set(extract_numeric(p) for p in pdf_price_matches if extract_numeric(p))
 
@@ -507,7 +498,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     note = page.add_text_annot(r.top_right, f"EMI MISMATCH [{model_name}]: Stated {format_inr(pdf_card_emi)} p.m., expected {format_inr(exp_model_emi)} p.m. from {excel_filename}")
                     note.update()
 
-    # E) Model Cashback & Promotional Banner Verification
     unique_models = {}
     for it in hardware_items_on_ticket:
         base = extract_generic_base_model(it["details"])
@@ -529,7 +519,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             "status": "pass" if model_matched else "fail"
         })
 
-    # F) Unapproved Promotional Cashback Banner Detection
     allowed_cashback_amounts = set(it["cashback_num"] for it in hardware_items_on_ticket if it.get("cashback_num"))
     pdf_cashback_claims = re.findall(r'(?:up\s*to\s*)?₹?\s*([0-9,]+)\*?\s*instant\s*cashback', normalized_full_text, re.IGNORECASE)
     pdf_cashback_claims += re.findall(r'cashback\s*of\s*₹?\s*([0-9,]+)', normalized_full_text, re.IGNORECASE)
@@ -565,7 +554,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                 )
                 note.update()
 
-    # 4. Terms & Conditions
     has_reseller_notice = check_statutory_notice(normalized_full_text)
     statutory_text = "Resellers are free to set their own prices below MRP."
     audit_findings.append({
@@ -604,7 +592,8 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
     doc.close()
 
     # -------------------------------------------------------------
-    # DISCREPANCY-DRIVEN AUTO-CORRECTION & REMEDIATION ENGINE
+    # PRECISION IN-PLACE AUTO-CORRECTION ENGINE
+    # Preserves original font, size, baseline, and layout with zero overlap
     # -------------------------------------------------------------
     try:
         doc_fix = fitz.open(pdf_path, filetype="pdf")
@@ -612,9 +601,85 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
         doc_fix = fitz.open(pdf_path)
     page_fix = doc_fix[0]
 
-    remediation_queue = []
+    replacements = {}
 
-    # 1. Clean legacy template placeholders
+    for f in audit_findings:
+        if f.get("status") != "fail":
+            continue
+        ftype = f.get("type", "")
+        f_found = f.get("found", "")
+        f_expected = f.get("expected", "")
+
+        if "Starting Offer Price" in ftype:
+            m_f = re.search(r'₹?\s*([0-9,]+)', f_found)
+            m_e = re.search(r'₹?\s*([0-9,]+)', f_expected)
+            if m_f and m_e:
+                w_str = m_f.group(1).replace(',', '')
+                r_str = m_e.group(1).replace(',', '')
+                replacements[m_f.group(1)] = m_e.group(1)
+                replacements[w_str] = r_str
+
+        elif "Monthly EMI" in ftype:
+            m_f = re.search(r'₹?\s*([0-9,]+)', f_found)
+            m_e = re.search(r'₹?\s*([0-9,]+)', f_expected)
+            if m_f and m_e:
+                w_str = m_f.group(1).replace(',', '')
+                r_str = m_e.group(1).replace(',', '')
+                replacements[m_f.group(1)] = m_e.group(1)
+                replacements[w_str] = r_str
+
+        elif "Unapproved Cashback" in ftype:
+            wrong_num = extract_numeric(f_found)
+            allowed_cbs = [it["cashback_num"] for it in hardware_items_on_ticket if it.get("cashback_num")]
+            if wrong_num and allowed_cbs:
+                right_cb = max(allowed_cbs)
+                replacements[f"{wrong_num:,}"] = f"{right_cb:,}"
+                replacements[str(wrong_num)] = str(right_cb)
+
+    remediation_queue = []
+    processed_spans = set()
+
+    text_dict = page_fix.get_text("dict")
+    for block in text_dict.get("blocks", []):
+        if "lines" not in block:
+            continue
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                span_text = span.get("text", "")
+                if not span_text.strip():
+                    continue
+
+                modified_text = span_text
+                needs_update = False
+                for wrong_val, correct_val in replacements.items():
+                    if wrong_val in modified_text:
+                        modified_text = modified_text.replace(wrong_val, correct_val)
+                        needs_update = True
+
+                if needs_update and modified_text != span_text:
+                    bbox = fitz.Rect(span["bbox"])
+                    redact_rect = fitz.Rect(bbox.x0 - 0.5, bbox.y0, bbox.x1 + 0.5, bbox.y1)
+                    
+                    span_key = (round(bbox.x0, 1), round(bbox.y0, 1), round(bbox.x1, 1), round(bbox.y1, 1))
+                    if span_key not in processed_spans:
+                        processed_spans.add(span_key)
+                        page_fix.add_redact_annot(redact_rect, fill=(1, 1, 1))
+                        
+                        origin = fitz.Point(span.get("origin", (bbox.x0, bbox.y1 - 1.5)))
+                        size = span.get("size", 8.5)
+                        font_str = str(span.get("font", "")).lower()
+                        flags = span.get("flags", 0)
+                        is_bold = ("bold" in font_str or "semibold" in font_str or "black" in font_str or bool(flags & 16))
+                        fontname = "hebo" if is_bold else "helv"
+                        
+                        color_int = span.get("color", 0)
+                        try:
+                            color = fitz.sRGB_to_rgb(color_int)
+                        except Exception:
+                            color = (0, 0, 0)
+
+                        remediation_queue.append((origin, modified_text, size, fontname, color))
+
     promo_matches_fix = page_fix.search_for("Add Affordability Messaging Here")
     for r in promo_matches_fix:
         page_fix.add_redact_annot(r, fill=(1, 1, 1))
@@ -623,67 +688,16 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
     for r in placeholders_fix:
         page_fix.add_redact_annot(r, fill=(1, 1, 1))
 
-    # 2. Correct Starting Offer Price mismatches
-    for f in audit_findings:
-        if f.get("status") == "fail" and "Starting Offer Price" in f.get("type", ""):
-            m_found = re.search(r'₹?\s*([0-9,]+)', f.get("found", ""))
-            m_exp = re.search(r'₹?\s*([0-9,]+)', f.get("expected", ""))
-            if m_found and m_exp:
-                wrong_num = extract_numeric(m_found.group(1))
-                right_fmt = format_inr(m_exp.group(1)) + "*"
-                if wrong_num:
-                    wrong_targets = [str(wrong_num), f"{wrong_num:,}", f"₹{wrong_num:,}"]
-                    for wt in wrong_targets:
-                        for rect in page_fix.search_for(wt):
-                            page_fix.add_redact_annot(rect, fill=(1, 1, 1))
-                            remediation_queue.append((rect, right_fmt))
-
-    # 3. Correct Starting Monthly EMI mismatches
-    for f in audit_findings:
-        if f.get("status") == "fail" and "Monthly EMI" in f.get("type", ""):
-            m_found = re.search(r'₹?\s*([0-9,]+)', f.get("found", ""))
-            m_exp = re.search(r'₹?\s*([0-9,]+)', f.get("expected", ""))
-            if m_found and m_exp:
-                wrong_num = extract_numeric(m_found.group(1))
-                right_fmt = format_inr(m_exp.group(1)) + "** p.m."
-                if wrong_num:
-                    wrong_targets = [str(wrong_num), f"{wrong_num:,}", f"₹{wrong_num:,}"]
-                    for wt in wrong_targets:
-                        for rect in page_fix.search_for(wt):
-                            page_fix.add_redact_annot(rect, fill=(1, 1, 1))
-                            remediation_queue.append((rect, right_fmt))
-
-    # 4. Correct Unapproved Promotional Cashback Claims & Banners
-    allowed_cbs = [it["cashback_num"] for it in hardware_items_on_ticket if it.get("cashback_num")]
-    right_cb_fmt = format_inr(max(allowed_cbs)) if allowed_cbs else ""
-
-    for f in audit_findings:
-        if f.get("status") == "fail" and "Unapproved Cashback" in f.get("type", ""):
-            wrong_num = extract_numeric(f.get("found", ""))
-            if wrong_num and right_cb_fmt:
-                wrong_targets = [str(wrong_num), f"{wrong_num:,}", f"₹{wrong_num:,}"]
-                for wt in wrong_targets:
-                    for rect in page_fix.search_for(wt):
-                        page_fix.add_redact_annot(rect, fill=(1, 1, 1))
-                        remediation_queue.append((rect, right_cb_fmt + "*"))
-
-    # 5. Apply all redactions and typeset replacement ground truth
-    if promo_matches_fix or placeholders_fix or remediation_queue:
+    if remediation_queue or promo_matches_fix or placeholders_fix:
         page_fix.apply_redactions()
+
+        for origin, text_to_insert, size, fontname, color in remediation_queue:
+            page_fix.insert_text(origin, text_to_insert, fontsize=size, fontname=fontname, color=color)
 
         for idx, r in enumerate(placeholders_fix):
             rep_price = price_db[idx]["mrp_str"] if idx < len(price_db) else ""
             if rep_price:
                 page_fix.insert_text(fitz.Point(r.x0, r.y1 - 1.5), rep_price, fontsize=8.5, fontname="helv", color=(0, 0, 0))
-
-        for rect, correct_text in remediation_queue:
-            page_fix.insert_text(
-                fitz.Point(rect.x0, rect.y1 - 1.0),
-                correct_text,
-                fontsize=8.5,
-                fontname="helv",
-                color=(0, 0, 0)
-            )
 
     doc_fix.save(corrected_path, garbage=4, deflate=True)
     doc_fix.close()
@@ -759,7 +773,6 @@ def process_ticket():
                 continue
             orig_name = os.path.basename(pf.filename)
 
-            # File extension enforcement: Reject non-PDF files in Agency PDF slot
             if not orig_name.lower().endswith('.pdf') and not getattr(pf, 'mimetype', '').endswith('pdf'):
                 results.append({
                     "filename": orig_name,
