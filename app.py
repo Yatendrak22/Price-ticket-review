@@ -674,7 +674,10 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                         
                         color_int = span.get("color", 0)
                         try:
-                            color = fitz.sRGB_to_rgb(color_int)
+                            r_col = ((color_int >> 16) & 255) / 255.0
+                            g_col = ((color_int >> 8) & 255) / 255.0
+                            b_col = (color_int & 255) / 255.0
+                            color = (r_col, g_col, b_col)
                         except Exception:
                             color = (0, 0, 0)
 
