@@ -80,7 +80,6 @@ def parse_master_data(excel_files, word_files):
                 if ws.max_row < 2:
                     continue
 
-                # Harvest every single numeric scalar from this entire sheet as a blanket whitelist
                 for r in ws.iter_rows(min_row=2, values_only=True):
                     for cell in r:
                         if isinstance(cell, (int, float)):
@@ -122,16 +121,13 @@ def parse_master_data(excel_files, word_files):
                     raw_details = normalize(get_val(details_idx))
 
                     if num_mrp and raw_details:
-                        # Extract cashback and discounts
                         cb_val_emi = extract_numeric(get_val(cb_emi)) or 0
                         cb_val_non = extract_numeric(get_val(cb_non_emi)) or 0
                         cb_val = max(cb_val_emi, cb_val_non) if (cb_val_emi or cb_val_non) else None
 
-                        # Extract loan installment
                         raw_loan = extract_numeric(get_val(loan_idx))
                         loan_val = raw_loan if (raw_loan and raw_loan >= 100) else None
 
-                        # Dynamic Effective Price
                         eff_val = extract_numeric(get_val(eff_idx))
                         if not eff_val and cb_val and num_mrp > cb_val:
                             eff_val = num_mrp - cb_val
@@ -150,13 +146,10 @@ def parse_master_data(excel_files, word_files):
         except Exception as e:
             print("Notice: Excel parsing notice:", e)
 
-    # Extract terms clauses from uploaded Approved Format files
     terms_clauses = []
     for word_path in word_files:
         if not word_path or not os.path.exists(word_path) or os.path.getsize(word_path) == 0:
             continue
-        
-        # 1. PDF template
         try:
             pdoc = fitz.open(word_path, filetype="pdf")
             for page in pdoc:
@@ -170,7 +163,6 @@ def parse_master_data(excel_files, word_files):
         except Exception:
             pass
 
-        # 2. Word document
         try:
             doc = docx.Document(word_path)
             for p in doc.paragraphs:
@@ -182,7 +174,6 @@ def parse_master_data(excel_files, word_files):
         except Exception:
             pass
 
-        # 3. Plain text
         try:
             with open(word_path, 'r', encoding='utf-8', errors='ignore') as f:
                 for line in f.read().split('\n'):
@@ -195,11 +186,6 @@ def parse_master_data(excel_files, word_files):
     return price_db, terms_clauses, ", ".join(excel_names), all_raw_numbers
 
 def extract_generic_base_model(details):
-    """
-    Completely dynamic base model extractor.
-    Zero hardcoded product names: derives the clean model title directly from any row
-    by dynamically stripping capacity specifications, connectivity, glass types, and trailing parentheticals.
-    """
     d = str(details or '').strip()
     d = re.sub(r'\s*\b\d+\s*(?:gb|tb)\b.*', '', d, flags=re.I)
     d = re.sub(r'\s*\b(wi-fi\s*\+\s*cellular|wi-fi|cellular)\b.*', '', d, flags=re.I)
@@ -209,12 +195,6 @@ def extract_generic_base_model(details):
     return d.strip()
 
 def check_excel_product_on_pdf(item, pdf_text_lower, pdf_filename=""):
-    """
-    Determines dynamically if a product from the uploaded Excel exists on this PDF ticket.
-    Extracts the base model directly from the row and verifies presence on the PDF layout.
-    Crucially: checks for exact word boundaries so 'iPhone' does not match 'iPhone Duo',
-    nor does a standalone ticket match unfeatured products.
-    """
     det = item["details"].lower()
     base_model = extract_generic_base_model(item["details"])
 
@@ -227,18 +207,15 @@ def check_excel_product_on_pdf(item, pdf_text_lower, pdf_filename=""):
     if not re.search(pat, combined_scope):
         return False
 
-    # Capacity Verification (if present in the row)
     cap_match = re.search(r'\b(\d+gb|\d+tb)\b', det)
     if cap_match:
         cap = cap_match.group(1)
         if not re.search(r'\b' + cap + r'\b', pdf_text_lower):
             return False
 
-    # Connectivity Verification (if present in the row)
     if "cellular" in det and "cellular" not in pdf_text_lower:
         return False
 
-    # Glass Type (if present in the row)
     if "nano-texture" in det and "nano-texture" not in pdf_text_lower:
         return False
 
@@ -318,7 +295,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
     normalized_full_text = normalize(pdf_full_text)
     pdf_text_lower = normalized_full_text.lower()
 
-    # 1. EXTRACT ALL PRICES DISPLAYED IN THE PDF
+    # 1. Extract all prices displayed in the PDF
     pdf_price_matches = re.findall(r'₹\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?)', pdf_full_text)
     pdf_numeric_prices = set(extract_numeric(p) for p in pdf_price_matches if extract_numeric(p))
 
@@ -333,15 +310,10 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
     excel_authorized_cbs = set(item["cashback_num"] for item in price_db if item.get("cashback_num"))
     excel_authorized_loans = set(item["loan_num"] for item in price_db if item.get("loan_num"))
     
-    # Blanket whitelist: every number in the Excel sheet is authorized
     all_authorized_excel_numbers = (
         excel_authorized_mrps | excel_authorized_effs | excel_authorized_cbs | excel_authorized_loans | (all_raw_numbers or set())
     )
 
-    # -----------------------------------------------------------------
-    # BIDIRECTIONAL CHECK 1:
-    # IF A PRODUCT/PRICE IS DISPLAYED IN THE AGENCY PDF BUT MISSING IN EXCEL -> FAIL!
-    # -----------------------------------------------------------------
     if price_db:
         unapproved_pdf_prices = [
             p for p in pdf_numeric_prices 
@@ -357,7 +329,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     "expected": f"Not found in currently uploaded Excel database ({excel_filename})",
                     "status": "fail"
                 })
-                # Search both unformatted and comma-formatted variants
                 search_targets = [str(unapp_price), f"{unapp_price:,}"]
                 fmt_inr_bare = format_inr(unapp_price).replace("₹", "").strip()
                 if fmt_inr_bare not in search_targets:
@@ -374,11 +345,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     note = page.add_text_annot(r.top_right, f"UNAUTHORIZED PRODUCT / PRICE: {format_inr(unapp_price)} is not approved in {excel_filename}.")
                     note.update()
 
-    # -----------------------------------------------------------------
-    # BIDIRECTIONAL CHECK 2:
-    # DYNAMIC PRODUCT & PRICE VERIFICATION
-    # Compares against both gross MRP and auto-calculated Net Effective Price
-    # -----------------------------------------------------------------
     matched_products_on_ticket = [
         item for item in price_db 
         if check_excel_product_on_pdf(item, pdf_text_lower, original_filename)
@@ -435,7 +401,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                 note = page.add_text_annot(r.top_right, f"PRICE ERROR: Expected {expected_str} from {excel_filename}")
                 note.update()
 
-    # Check for unpopulated template placeholders
     placeholders = page.search_for("₹000.00") + page.search_for("₹000")
     if placeholders:
         for r in placeholders:
@@ -450,7 +415,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             "status": "fail"
         })
 
-    # Check 3: Per-Model Card Starting Offer Price Validation
     hardware_items_on_ticket = matched_products_on_ticket
 
     exp_starting_price = None
@@ -514,7 +478,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     )
                     note.update()
 
-    # Check 4: Dynamic Per-Card Monthly EMI Validation
     for model_name, items_list in model_groups.items():
         loan_items = [it["loan_num"] for it in items_list if (it.get("loan_num") and it["loan_num"] >= 100)]
         if not loan_items:
@@ -544,7 +507,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     note = page.add_text_annot(r.top_right, f"EMI MISMATCH [{model_name}]: Stated {format_inr(pdf_card_emi)} p.m., expected {format_inr(exp_model_emi)} p.m. from {excel_filename}")
                     note.update()
 
-    # E) Model Cashback & Promotional Banner Verification (Strict Layout Scoping)
+    # E) Model Cashback & Promotional Banner Verification
     unique_models = {}
     for it in hardware_items_on_ticket:
         base = extract_generic_base_model(it["details"])
@@ -640,12 +603,18 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
     doc.save(redlined_path)
     doc.close()
 
+    # -------------------------------------------------------------
+    # DISCREPANCY-DRIVEN AUTO-CORRECTION & REMEDIATION ENGINE
+    # -------------------------------------------------------------
     try:
         doc_fix = fitz.open(pdf_path, filetype="pdf")
     except Exception:
         doc_fix = fitz.open(pdf_path)
     page_fix = doc_fix[0]
 
+    remediation_queue = []
+
+    # 1. Clean legacy template placeholders
     promo_matches_fix = page_fix.search_for("Add Affordability Messaging Here")
     for r in promo_matches_fix:
         page_fix.add_redact_annot(r, fill=(1, 1, 1))
@@ -654,12 +623,67 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
     for r in placeholders_fix:
         page_fix.add_redact_annot(r, fill=(1, 1, 1))
 
-    if promo_matches_fix or placeholders_fix:
+    # 2. Correct Starting Offer Price mismatches
+    for f in audit_findings:
+        if f.get("status") == "fail" and "Starting Offer Price" in f.get("type", ""):
+            m_found = re.search(r'₹?\s*([0-9,]+)', f.get("found", ""))
+            m_exp = re.search(r'₹?\s*([0-9,]+)', f.get("expected", ""))
+            if m_found and m_exp:
+                wrong_num = extract_numeric(m_found.group(1))
+                right_fmt = format_inr(m_exp.group(1)) + "*"
+                if wrong_num:
+                    wrong_targets = [str(wrong_num), f"{wrong_num:,}", f"₹{wrong_num:,}"]
+                    for wt in wrong_targets:
+                        for rect in page_fix.search_for(wt):
+                            page_fix.add_redact_annot(rect, fill=(1, 1, 1))
+                            remediation_queue.append((rect, right_fmt))
+
+    # 3. Correct Starting Monthly EMI mismatches
+    for f in audit_findings:
+        if f.get("status") == "fail" and "Monthly EMI" in f.get("type", ""):
+            m_found = re.search(r'₹?\s*([0-9,]+)', f.get("found", ""))
+            m_exp = re.search(r'₹?\s*([0-9,]+)', f.get("expected", ""))
+            if m_found and m_exp:
+                wrong_num = extract_numeric(m_found.group(1))
+                right_fmt = format_inr(m_exp.group(1)) + "** p.m."
+                if wrong_num:
+                    wrong_targets = [str(wrong_num), f"{wrong_num:,}", f"₹{wrong_num:,}"]
+                    for wt in wrong_targets:
+                        for rect in page_fix.search_for(wt):
+                            page_fix.add_redact_annot(rect, fill=(1, 1, 1))
+                            remediation_queue.append((rect, right_fmt))
+
+    # 4. Correct Unapproved Promotional Cashback Claims & Banners
+    allowed_cbs = [it["cashback_num"] for it in hardware_items_on_ticket if it.get("cashback_num")]
+    right_cb_fmt = format_inr(max(allowed_cbs)) if allowed_cbs else ""
+
+    for f in audit_findings:
+        if f.get("status") == "fail" and "Unapproved Cashback" in f.get("type", ""):
+            wrong_num = extract_numeric(f.get("found", ""))
+            if wrong_num and right_cb_fmt:
+                wrong_targets = [str(wrong_num), f"{wrong_num:,}", f"₹{wrong_num:,}"]
+                for wt in wrong_targets:
+                    for rect in page_fix.search_for(wt):
+                        page_fix.add_redact_annot(rect, fill=(1, 1, 1))
+                        remediation_queue.append((rect, right_cb_fmt + "*"))
+
+    # 5. Apply all redactions and typeset replacement ground truth
+    if promo_matches_fix or placeholders_fix or remediation_queue:
         page_fix.apply_redactions()
+
         for idx, r in enumerate(placeholders_fix):
             rep_price = price_db[idx]["mrp_str"] if idx < len(price_db) else ""
             if rep_price:
                 page_fix.insert_text(fitz.Point(r.x0, r.y1 - 1.5), rep_price, fontsize=8.5, fontname="helv", color=(0, 0, 0))
+
+        for rect, correct_text in remediation_queue:
+            page_fix.insert_text(
+                fitz.Point(rect.x0, rect.y1 - 1.0),
+                correct_text,
+                fontsize=8.5,
+                fontname="helv",
+                color=(0, 0, 0)
+            )
 
     doc_fix.save(corrected_path, garbage=4, deflate=True)
     doc_fix.close()
