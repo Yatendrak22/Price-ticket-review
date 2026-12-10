@@ -593,7 +593,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
 
     # -------------------------------------------------------------
     # PRECISION IN-PLACE AUTO-CORRECTION ENGINE
-    # Preserves original font, size, baseline, and layout with zero overlap
+    # Preserves original font, size, baseline, and currency symbol (₹)
     # -------------------------------------------------------------
     try:
         doc_fix = fitz.open(pdf_path, filetype="pdf")
@@ -601,77 +601,18 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
         doc_fix = fitz.open(pdf_path)
     page_fix = doc_fix[0]
 
-    replacements = {}
-
-    for f in audit_findings:
-        if f.get("status") != "fail":
-            continue
-        ftype = f.get("type", "")
-        f_found = f.get("found", "")
-        f_expected = f.get("expected", "")
-
-        if "Starting Offer Price" in ftype:
-            m_f = re.search(r'₹?\s*([0-9,]+)', f_found)
-            m_e = re.search(r'₹?\s*([0-9,]+)', f_expected)
-            if m_f and m_e:
-                w_str = m_f.group(1).replace(',', '')
-                r_str = m_e.group(1).replace(',', '')
-                replacements[m_f.group(1)] = m_e.group(1)
-                replacements[w_str] = r_str
-
-        elif "Monthly EMI" in ftype:
-            m_f = re.search(r'₹?\s*([0-9,]+)', f_found)
-            m_e = re.search(r'₹?\s*([0-9,]+)', f_expected)
-            if m_f and m_e:
-                w_str = m_f.group(1).replace(',', '')
-                r_str = m_e.group(1).replace(',', '')
-                replacements[m_f.group(1)] = m_e.group(1)
-                replacements[w_str] = r_str
-
-        elif "Unapproved Cashback" in ftype:
-            wrong_num = extract_numeric(f_found)
-            allowed_cbs = [it["cashback_num"] for it in hardware_items_on_ticket if it.get("cashback_num")]
-            if wrong_num and allowed_cbs:
-                right_cb = max(allowed_cbs)
-                replacements[f"{wrong_num:,}"] = f"{right_cb:,}"
-                replacements[str(wrong_num)] = str(right_cb)
-
-    remediation_queue = []
-    processed_spans = set()
-
-    text_dict = page_fix.get_text("dict")
-    for block in text_dict.get("blocks", []):
-        if "lines" not in block:
-            continue
-        for line in block.get("lines", []):
-            for span in line.get("spans", []):
-                span_text = span.get("text", "")
-                if not span_text.strip():
-                    continue
-
-                modified_text = span_text
-                needs_update = False
-                for wrong_val, correct_val in replacements.items():
-                    if wrong_val in modified_text:
-                        modified_text = modified_text.replace(wrong_val, correct_val)
-                        needs_update = True
-
-                if needs_update and modified_text != span_text:
-                    bbox = fitz.Rect(span["bbox"])
-                    redact_rect = fitz.Rect(bbox.x0 - 0.5, bbox.y0, bbox.x1 + 0.5, bbox.y1)
-                    
-                    span_key = (round(bbox.x0, 1), round(bbox.y0, 1), round(bbox.x1, 1), round(bbox.y1, 1))
-                    if span_key not in processed_spans:
-                        processed_spans.add(span_key)
-                        page_fix.add_redact_annot(redact_rect, fill=(1, 1, 1))
-                        
-                        origin = fitz.Point(span.get("origin", (bbox.x0, bbox.y1 - 1.5)))
-                        size = span.get("size", 8.5)
+    def get_span_style_at_rect(page, rect):
+        text_dict = page.get_text("dict")
+        for block in text_dict.get("blocks", []):
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    sbox = fitz.Rect(span["bbox"])
+                    if sbox.intersects(rect):
+                        size = span.get("size", (rect.y1 - rect.y0) * 0.85)
                         font_str = str(span.get("font", "")).lower()
                         flags = span.get("flags", 0)
                         is_bold = ("bold" in font_str or "semibold" in font_str or "black" in font_str or bool(flags & 16))
                         fontname = "hebo" if is_bold else "helv"
-                        
                         color_int = span.get("color", 0)
                         try:
                             r_col = ((color_int >> 16) & 255) / 255.0
@@ -680,27 +621,86 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                             color = (r_col, g_col, b_col)
                         except Exception:
                             color = (0, 0, 0)
+                        origin_y = span.get("origin", (0, rect.y1 - 1.0))[1]
+                        return size, fontname, color, origin_y
+        return (rect.y1 - rect.y0) * 0.85, "helv", (0, 0, 0), rect.y1 - 1.0
 
-                        remediation_queue.append((origin, modified_text, size, fontname, color))
+    # Collect discrepancies to remediate (ONLY digits and commas, NEVER the ₹ symbol)
+    remediation_items = []
 
+    for f in audit_findings:
+        if f.get("status") != "fail":
+            continue
+        ftype = f.get("type", "")
+        f_found = f.get("found", "")
+        f_expected = f.get("expected", "")
+
+        # 1. Starting Offer Price
+        if "Starting Offer Price" in ftype:
+            m_f = re.search(r'([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f_found)
+            m_e = re.search(r'([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f_expected)
+            if m_f and m_e and m_f.group(1) != m_e.group(1):
+                remediation_items.append((m_f.group(1), m_e.group(1)))
+                remediation_items.append((m_f.group(1).replace(',', ''), m_e.group(1).replace(',', '')))
+
+        # 2. Starting Monthly EMI
+        elif "Monthly EMI" in ftype:
+            m_f = re.search(r'([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f_found)
+            m_e = re.search(r'([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f_expected)
+            if m_f and m_e and m_f.group(1) != m_e.group(1):
+                remediation_items.append((m_f.group(1), m_e.group(1)))
+                remediation_items.append((m_f.group(1).replace(',', ''), m_e.group(1).replace(',', '')))
+
+        # 3. Unapproved Promotional Cashback Banner & Claims
+        elif "Unapproved Cashback" in ftype:
+            wrong_num = extract_numeric(f_found)
+            allowed_cbs = [it["cashback_num"] for it in hardware_items_on_ticket if it.get("cashback_num")]
+            if wrong_num and allowed_cbs:
+                right_cb = max(allowed_cbs)
+                if wrong_num != right_cb:
+                    remediation_items.append((f"{wrong_num:,}", f"{right_cb:,}"))
+                    remediation_items.append((str(wrong_num), str(right_cb)))
+
+    remediation_queue = []
+    redacted_rects = []
+
+    for wrong_str, right_str in remediation_items:
+        # Search for exact numeric string (excludes ₹ and asterisks)
+        rects = page_fix.search_for(wrong_str)
+        for r in rects:
+            if any(r.intersects(existing) and abs(r.x0 - existing.x0) < 2 for existing in redacted_rects):
+                continue
+            redacted_rects.append(r)
+
+            # Redact ONLY the digits (₹ remains untouched on the PDF)
+            page_fix.add_redact_annot(r, fill=(1, 1, 1))
+
+            size, fontname, color, origin_y = get_span_style_at_rect(page_fix, r)
+            insert_pt = fitz.Point(r.x0, origin_y)
+            remediation_queue.append((insert_pt, right_str, size, fontname, color))
+
+    # Clean unreplaced template placeholders
     promo_matches_fix = page_fix.search_for("Add Affordability Messaging Here")
     for r in promo_matches_fix:
         page_fix.add_redact_annot(r, fill=(1, 1, 1))
 
-    placeholders_fix = page_fix.search_for("₹000.00") + page_fix.search_for("₹000")
+    placeholders_fix = page_fix.search_for("000.00") + page_fix.search_for("000")
     for r in placeholders_fix:
         page_fix.add_redact_annot(r, fill=(1, 1, 1))
 
     if remediation_queue or promo_matches_fix or placeholders_fix:
         page_fix.apply_redactions()
 
-        for origin, text_to_insert, size, fontname, color in remediation_queue:
-            page_fix.insert_text(origin, text_to_insert, fontsize=size, fontname=fontname, color=color)
+        # Insert only replacement digits (₹ already exists untouched)
+        for pt, text_to_insert, size, fontname, color in remediation_queue:
+            page_fix.insert_text(pt, text_to_insert, fontsize=size, fontname=fontname, color=color)
 
         for idx, r in enumerate(placeholders_fix):
             rep_price = price_db[idx]["mrp_str"] if idx < len(price_db) else ""
             if rep_price:
-                page_fix.insert_text(fitz.Point(r.x0, r.y1 - 1.5), rep_price, fontsize=8.5, fontname="helv", color=(0, 0, 0))
+                # Remove ₹ so original ₹ is preserved
+                rep_clean = rep_price.replace("₹", "").strip()
+                page_fix.insert_text(fitz.Point(r.x0, r.y1 - 1.5), rep_clean, fontsize=8.5, fontname="helv", color=(0, 0, 0))
 
     doc_fix.save(corrected_path, garbage=4, deflate=True)
     doc_fix.close()
