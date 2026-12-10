@@ -460,14 +460,15 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                 rects_to_mark = page.search_for(price_str_to_search) or page.search_for(str(pdf_card_start_price))
 
                 for r in rects_to_mark:
-                    annot = page.add_highlight_annot(r)
-                    annot.set_colors(stroke=(1, 0, 0))
-                    annot.update()
-                    note = page.add_text_annot(
-                        r.top_right,
-                        f"STARTING PRICE MISMATCH [{model_name}]: Found {format_inr(pdf_card_start_price)}*, but Excel mandates {format_inr(model_exp_eff)}* (MRP {format_inr(model_exp_mrp)} minus {format_inr(base_item.get('cashback_num') or 0)} Cashback from {excel_filename})."
-                    )
-                    note.update()
+                    if r.y0 < 90:  # Mark only in header
+                        annot = page.add_highlight_annot(r)
+                        annot.set_colors(stroke=(1, 0, 0))
+                        annot.update()
+                        note = page.add_text_annot(
+                            r.top_right,
+                            f"STARTING PRICE MISMATCH [{model_name}]: Found {format_inr(pdf_card_start_price)}*, but Excel mandates {format_inr(model_exp_eff)}* (MRP {format_inr(model_exp_mrp)} minus {format_inr(base_item.get('cashback_num') or 0)} Cashback from {excel_filename})."
+                        )
+                        note.update()
 
     for model_name, items_list in model_groups.items():
         loan_items = [it["loan_num"] for it in items_list if (it.get("loan_num") and it["loan_num"] >= 100)]
@@ -492,11 +493,12 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                 price_str = f"{pdf_card_emi:,}"
                 rects = page.search_for(price_str) or page.search_for(str(pdf_card_emi))
                 for r in rects:
-                    annot = page.add_highlight_annot(r)
-                    annot.set_colors(stroke=(1, 0, 0))
-                    annot.update()
-                    note = page.add_text_annot(r.top_right, f"EMI MISMATCH [{model_name}]: Stated {format_inr(pdf_card_emi)} p.m., expected {format_inr(exp_model_emi)} p.m. from {excel_filename}")
-                    note.update()
+                    if r.y0 < 90:
+                        annot = page.add_highlight_annot(r)
+                        annot.set_colors(stroke=(1, 0, 0))
+                        annot.update()
+                        note = page.add_text_annot(r.top_right, f"EMI MISMATCH [{model_name}]: Stated {format_inr(pdf_card_emi)} p.m., expected {format_inr(exp_model_emi)} p.m. from {excel_filename}")
+                        note.update()
 
     unique_models = {}
     for it in hardware_items_on_ticket:
@@ -601,31 +603,43 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
         doc_fix = fitz.open(pdf_path)
     page_fix = doc_fix[0]
 
-    def get_span_style_at_rect(page, rect):
+    def get_span_style_at_rect(page, rect, target_text=""):
         text_dict = page.get_text("dict")
+        best_span = None
+        max_overlap = 0.0
+
         for block in text_dict.get("blocks", []):
             for line in block.get("lines", []):
                 for span in line.get("spans", []):
                     sbox = fitz.Rect(span["bbox"])
-                    if sbox.intersects(rect):
-                        size = span.get("size", (rect.y1 - rect.y0) * 0.85)
-                        font_str = str(span.get("font", "")).lower()
-                        flags = span.get("flags", 0)
-                        is_bold = ("bold" in font_str or "semibold" in font_str or "black" in font_str or bool(flags & 16))
-                        fontname = "hebo" if is_bold else "helv"
-                        color_int = span.get("color", 0)
-                        try:
-                            r_col = ((color_int >> 16) & 255) / 255.0
-                            g_col = ((color_int >> 8) & 255) / 255.0
-                            b_col = (color_int & 255) / 255.0
-                            color = (r_col, g_col, b_col)
-                        except Exception:
-                            color = (0, 0, 0)
-                        origin_y = span.get("origin", (0, rect.y1 - 1.0))[1]
-                        return size, fontname, color, origin_y
-        return (rect.y1 - rect.y0) * 0.85, "helv", (0, 0, 0), rect.y1 - 1.0
+                    intersect_rect = rect.intersect(sbox)
+                    if not intersect_rect.is_empty:
+                        overlap = intersect_rect.get_area()
+                        if overlap > max_overlap:
+                            max_overlap = overlap
+                            best_span = span
 
-    # Collect discrepancies to remediate (ONLY digits and commas, NEVER the ₹ symbol)
+        if best_span is not None:
+            size = best_span.get("size", (rect.y1 - rect.y0) * 0.85)
+            font_str = str(best_span.get("font", "")).lower()
+            flags = best_span.get("flags", 0)
+            is_bold = ("bold" in font_str or "semibold" in font_str or "black" in font_str or bool(flags & 16))
+            fontname = "hebo" if is_bold else "helv"
+            color_int = best_span.get("color", 0)
+            try:
+                r_col = ((color_int >> 16) & 255) / 255.0
+                g_col = ((color_int >> 8) & 255) / 255.0
+                b_col = (color_int & 255) / 255.0
+                color = (r_col, g_col, b_col)
+            except Exception:
+                color = (0, 0, 0)
+            origin_y = best_span.get("origin", (0, rect.y1 - 1.5))[1]
+            return size, fontname, color, origin_y
+
+        return (rect.y1 - rect.y0) * 0.85, "helv", (0, 0, 0), rect.y1 - 1.5
+
+    # Collect discrepancies to remediate with exact layout zone scoping
+    # zone: 'header' (y < 90), 'table' (80 <= y <= 165), 'banner_footnotes' (y > 150)
     remediation_items = []
 
     for f in audit_findings:
@@ -635,39 +649,45 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
         f_found = f.get("found", "")
         f_expected = f.get("expected", "")
 
-        # 1. Starting Offer Price
+        # 1. Starting Offer Price (Header zone ONLY: y < 90)
         if "Starting Offer Price" in ftype:
             m_f = re.search(r'([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f_found)
             m_e = re.search(r'([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f_expected)
             if m_f and m_e and m_f.group(1) != m_e.group(1):
-                remediation_items.append((m_f.group(1), m_e.group(1)))
-                remediation_items.append((m_f.group(1).replace(',', ''), m_e.group(1).replace(',', '')))
+                remediation_items.append((m_f.group(1), m_e.group(1), 'header'))
+                remediation_items.append((m_f.group(1).replace(',', ''), m_e.group(1).replace(',', ''), 'header'))
 
-        # 2. Starting Monthly EMI
+        # 2. Starting Monthly EMI (Header zone ONLY: y < 90)
         elif "Monthly EMI" in ftype:
             m_f = re.search(r'([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f_found)
             m_e = re.search(r'([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f_expected)
             if m_f and m_e and m_f.group(1) != m_e.group(1):
-                remediation_items.append((m_f.group(1), m_e.group(1)))
-                remediation_items.append((m_f.group(1).replace(',', ''), m_e.group(1).replace(',', '')))
+                remediation_items.append((m_f.group(1), m_e.group(1), 'header'))
+                remediation_items.append((m_f.group(1).replace(',', ''), m_e.group(1).replace(',', ''), 'header'))
 
-        # 3. Unapproved Promotional Cashback Banner & Claims
+        # 3. Unapproved Promotional Cashback Banner & Claims (Banner & Footnotes: y > 150)
         elif "Unapproved Cashback" in ftype:
             wrong_num = extract_numeric(f_found)
             allowed_cbs = [it["cashback_num"] for it in hardware_items_on_ticket if it.get("cashback_num")]
             if wrong_num and allowed_cbs:
                 right_cb = max(allowed_cbs)
                 if wrong_num != right_cb:
-                    remediation_items.append((f"{wrong_num:,}", f"{right_cb:,}"))
-                    remediation_items.append((str(wrong_num), str(right_cb)))
+                    remediation_items.append((f"{wrong_num:,}", f"{right_cb:,}", 'banner_footnotes'))
+                    remediation_items.append((str(wrong_num), str(right_cb), 'banner_footnotes'))
 
     remediation_queue = []
     redacted_rects = []
 
-    for wrong_str, right_str in remediation_items:
+    for wrong_str, right_str, zone in remediation_items:
         # Search for exact numeric string (excludes ₹ and asterisks)
         rects = page_fix.search_for(wrong_str)
         for r in rects:
+            # Zone isolation
+            if zone == 'header' and r.y0 >= 90:
+                continue
+            if zone == 'banner_footnotes' and r.y0 <= 150:
+                continue
+
             if any(r.intersects(existing) and abs(r.x0 - existing.x0) < 2 for existing in redacted_rects):
                 continue
             redacted_rects.append(r)
@@ -675,16 +695,16 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             # Redact ONLY the digits (₹ remains untouched on the PDF)
             page_fix.add_redact_annot(r, fill=(1, 1, 1))
 
-            size, fontname, color, origin_y = get_span_style_at_rect(page_fix, r)
+            size, fontname, color, origin_y = get_span_style_at_rect(page_fix, r, wrong_str)
             insert_pt = fitz.Point(r.x0, origin_y)
             remediation_queue.append((insert_pt, right_str, size, fontname, color))
 
-    # Clean unreplaced template placeholders
+    # Clean unreplaced template placeholders (matches literal unfilled designer templates only)
     promo_matches_fix = page_fix.search_for("Add Affordability Messaging Here")
     for r in promo_matches_fix:
         page_fix.add_redact_annot(r, fill=(1, 1, 1))
 
-    placeholders_fix = page_fix.search_for("000.00") + page_fix.search_for("000")
+    placeholders_fix = page_fix.search_for("₹000.00") + page_fix.search_for("₹000")
     for r in placeholders_fix:
         page_fix.add_redact_annot(r, fill=(1, 1, 1))
 
@@ -698,9 +718,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
         for idx, r in enumerate(placeholders_fix):
             rep_price = price_db[idx]["mrp_str"] if idx < len(price_db) else ""
             if rep_price:
-                # Remove ₹ so original ₹ is preserved
-                rep_clean = rep_price.replace("₹", "").strip()
-                page_fix.insert_text(fitz.Point(r.x0, r.y1 - 1.5), rep_clean, fontsize=8.5, fontname="helv", color=(0, 0, 0))
+                page_fix.insert_text(fitz.Point(r.x0, r.y1 - 1.5), rep_price, fontsize=8.5, fontname="helv", color=(0, 0, 0))
 
     doc_fix.save(corrected_path, garbage=4, deflate=True)
     doc_fix.close()
