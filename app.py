@@ -442,6 +442,10 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
 
         escaped_model = re.escape(model_name.lower()).replace(r'\(', r'[\(\s]*').replace(r'\)', r'[\)\s]*')
         card_start_match = re.search(escaped_model + r'(?:[^\n₹]{0,60})?(?:starting\s*)?₹\s*([0-9,]+)\*?', normalized_full_text, re.IGNORECASE)
+        if not card_start_match:
+            card_start_match = re.search(r'₹\s*([0-9,]+)\*?\s*or\s*₹?\s*([0-9,]+)\*?\*?\s*p\.m\.', normalized_full_text, re.IGNORECASE)
+        if not card_start_match:
+            card_start_match = re.search(r'starting\s*(?:[^\n₹]{0,25})?₹?\s*([0-9,]+)\*?', normalized_full_text, re.IGNORECASE)
 
         if card_start_match:
             pdf_card_start_price = extract_numeric(card_start_match.group(1))
@@ -460,7 +464,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                 rects_to_mark = page.search_for(price_str_to_search) or page.search_for(str(pdf_card_start_price))
 
                 for r in rects_to_mark:
-                    if r.y0 < 90:  # Mark only in header
+                    if r.y0 < 90:
                         annot = page.add_highlight_annot(r)
                         annot.set_colors(stroke=(1, 0, 0))
                         annot.update()
@@ -478,6 +482,8 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
 
         escaped_model = re.escape(model_name.lower()).replace(r'\(', r'[\(\s]*').replace(r'\)', r'[\)\s]*')
         card_emi_match = re.search(escaped_model + r'(?:[^\n₹]{0,60})?or\s*₹?\s*(\d[\d,]*)\*?\*?\s*p\.m\.', normalized_full_text, re.IGNORECASE)
+        if not card_emi_match:
+            card_emi_match = re.search(r'or\s*₹?\s*(\d[\d,]*)\*?\*?\s*p\.m\.', normalized_full_text, re.IGNORECASE)
 
         if card_emi_match:
             pdf_card_emi = extract_numeric(card_emi_match.group(1))
@@ -595,7 +601,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
 
     # -------------------------------------------------------------
     # PRECISION IN-PLACE AUTO-CORRECTION ENGINE
-    # Preserves original font, size, baseline, and currency symbol (₹)
+    # Uses native MuPDF redaction replacement: zero rotation, zero font explosion
     # -------------------------------------------------------------
     try:
         doc_fix = fitz.open(pdf_path, filetype="pdf")
@@ -620,7 +626,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                             best_span = span
 
         if best_span is not None:
-            size = best_span.get("size", (rect.y1 - rect.y0) * 0.85)
             font_str = str(best_span.get("font", "")).lower()
             flags = best_span.get("flags", 0)
             is_bold = ("bold" in font_str or "semibold" in font_str or "black" in font_str or bool(flags & 16))
@@ -634,9 +639,9 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             except Exception:
                 color = (0, 0, 0)
             origin_y = best_span.get("origin", (0, rect.y1 - 1.5))[1]
-            return size, fontname, color, origin_y
+            return fontname, color, origin_y
 
-        return (rect.y1 - rect.y0) * 0.85, "helv", (0, 0, 0), rect.y1 - 1.5
+        return "helv", (0, 0, 0), rect.y1 - 1.5
 
     # Collect discrepancies to remediate with exact layout zone scoping
     # zone: 'header' (y < 90), 'table' (80 <= y <= 165), 'banner_footnotes' (y > 150)
@@ -675,8 +680,8 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                     remediation_items.append((f"{wrong_num:,}", f"{right_cb:,}", 'banner_footnotes'))
                     remediation_items.append((str(wrong_num), str(right_cb), 'banner_footnotes'))
 
-    remediation_queue = []
     redacted_rects = []
+    has_edits = False
 
     for wrong_str, right_str, zone in remediation_items:
         # Search for exact numeric string (excludes ₹ and asterisks)
@@ -692,33 +697,44 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                 continue
             redacted_rects.append(r)
 
-            # Redact ONLY the digits (₹ remains untouched on the PDF)
-            page_fix.add_redact_annot(r, fill=(1, 1, 1))
+            fontname, color, origin_y = get_span_style_at_rect(page_fix, r, wrong_str)
+            bounded_size = max(3.5, min(round(r.height * 0.82, 1), 12.5))
 
-            size, fontname, color, origin_y = get_span_style_at_rect(page_fix, r, wrong_str)
-            insert_pt = fitz.Point(r.x0, origin_y)
-            remediation_queue.append((insert_pt, right_str, size, fontname, color))
+            # Redact and replace directly inside the exact bounding box
+            page_fix.add_redact_annot(
+                r,
+                text=right_str,
+                fontname=fontname,
+                fontsize=bounded_size,
+                text_color=color,
+                fill=(1, 1, 1),
+                align=fitz.TEXT_ALIGN_LEFT
+            )
+            has_edits = True
 
     # Clean unreplaced template placeholders (matches literal unfilled designer templates only)
     promo_matches_fix = page_fix.search_for("Add Affordability Messaging Here")
     for r in promo_matches_fix:
         page_fix.add_redact_annot(r, fill=(1, 1, 1))
+        has_edits = True
 
     placeholders_fix = page_fix.search_for("₹000.00") + page_fix.search_for("₹000")
-    for r in placeholders_fix:
-        page_fix.add_redact_annot(r, fill=(1, 1, 1))
+    for idx, r in enumerate(placeholders_fix):
+        rep_price = price_db[idx]["mrp_str"] if idx < len(price_db) else ""
+        if rep_price:
+            page_fix.add_redact_annot(
+                r,
+                text=rep_price,
+                fontname="helv",
+                fontsize=8.5,
+                text_color=(0, 0, 0),
+                fill=(1, 1, 1),
+                align=fitz.TEXT_ALIGN_LEFT
+            )
+            has_edits = True
 
-    if remediation_queue or promo_matches_fix or placeholders_fix:
+    if has_edits:
         page_fix.apply_redactions()
-
-        # Insert only replacement digits (₹ already exists untouched)
-        for pt, text_to_insert, size, fontname, color in remediation_queue:
-            page_fix.insert_text(pt, text_to_insert, fontsize=size, fontname=fontname, color=color)
-
-        for idx, r in enumerate(placeholders_fix):
-            rep_price = price_db[idx]["mrp_str"] if idx < len(price_db) else ""
-            if rep_price:
-                page_fix.insert_text(fitz.Point(r.x0, r.y1 - 1.5), rep_price, fontsize=8.5, fontname="helv", color=(0, 0, 0))
 
     doc_fix.save(corrected_path, garbage=4, deflate=True)
     doc_fix.close()
