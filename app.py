@@ -527,6 +527,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             "status": "pass" if model_matched else "fail"
         })
 
+    # F) Unapproved Promotional Cashback Banner Detection
     allowed_cashback_amounts = set(it["cashback_num"] for it in hardware_items_on_ticket if it.get("cashback_num"))
     pdf_cashback_claims = re.findall(r'(?:up\s*to\s*)?₹?\s*([0-9,]+)\*?\s*instant\s*cashback', normalized_full_text, re.IGNORECASE)
     pdf_cashback_claims += re.findall(r'cashback\s*of\s*₹?\s*([0-9,]+)', normalized_full_text, re.IGNORECASE)
@@ -684,10 +685,8 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
     has_edits = False
 
     for wrong_str, right_str, zone in remediation_items:
-        # Search for exact numeric string (excludes ₹ and asterisks)
         rects = page_fix.search_for(wrong_str)
         for r in rects:
-            # Zone isolation
             if zone == 'header' and r.y0 >= 90:
                 continue
             if zone == 'banner_footnotes' and r.y0 <= 150:
@@ -700,7 +699,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             fontname, color, origin_y = get_span_style_at_rect(page_fix, r, wrong_str)
             bounded_size = max(3.5, min(round(r.height * 0.82, 1), 12.5))
 
-            # Redact and replace directly inside the exact bounding box
             page_fix.add_redact_annot(
                 r,
                 text=right_str,
@@ -712,7 +710,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             )
             has_edits = True
 
-    # Clean unreplaced template placeholders (matches literal unfilled designer templates only)
     promo_matches_fix = page_fix.search_for("Add Affordability Messaging Here")
     for r in promo_matches_fix:
         page_fix.add_redact_annot(r, fill=(1, 1, 1))
