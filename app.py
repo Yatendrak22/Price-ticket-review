@@ -464,7 +464,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                 rects_to_mark = page.search_for(price_str_to_search) or page.search_for(str(pdf_card_start_price))
 
                 for r in rects_to_mark:
-                    if r.y0 < 90:
+                    if r.y0 < (page.rect.height * 0.35):
                         annot = page.add_highlight_annot(r)
                         annot.set_colors(stroke=(1, 0, 0))
                         annot.update()
@@ -499,7 +499,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                 price_str = f"{pdf_card_emi:,}"
                 rects = page.search_for(price_str) or page.search_for(str(pdf_card_emi))
                 for r in rects:
-                    if r.y0 < 90:
+                    if r.y0 < (page.rect.height * 0.35):
                         annot = page.add_highlight_annot(r)
                         annot.set_colors(stroke=(1, 0, 0))
                         annot.update()
@@ -527,7 +527,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             "status": "pass" if model_matched else "fail"
         })
 
-    # F) Unapproved Promotional Cashback Banner Detection
     allowed_cashback_amounts = set(it["cashback_num"] for it in hardware_items_on_ticket if it.get("cashback_num"))
     pdf_cashback_claims = re.findall(r'(?:up\s*to\s*)?₹?\s*([0-9,]+)\*?\s*instant\s*cashback', normalized_full_text, re.IGNORECASE)
     pdf_cashback_claims += re.findall(r'cashback\s*of\s*₹?\s*([0-9,]+)', normalized_full_text, re.IGNORECASE)
@@ -644,8 +643,6 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
 
         return "helv", (0, 0, 0), rect.y1 - 1.5
 
-    # Collect discrepancies to remediate with exact layout zone scoping
-    # zone: 'header' (y < 90), 'table' (80 <= y <= 165), 'banner_footnotes' (y > 150)
     remediation_items = []
 
     for f in audit_findings:
@@ -655,7 +652,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
         f_found = f.get("found", "")
         f_expected = f.get("expected", "")
 
-        # 1. Starting Offer Price (Header zone ONLY: y < 90)
+        # 1. Starting Offer Price (Header zone: top 35% of page)
         if "Starting Offer Price" in ftype:
             m_f = re.search(r'([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f_found)
             m_e = re.search(r'([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f_expected)
@@ -663,7 +660,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                 remediation_items.append((m_f.group(1), m_e.group(1), 'header'))
                 remediation_items.append((m_f.group(1).replace(',', ''), m_e.group(1).replace(',', ''), 'header'))
 
-        # 2. Starting Monthly EMI (Header zone ONLY: y < 90)
+        # 2. Starting Monthly EMI (Header zone: top 35% of page)
         elif "Monthly EMI" in ftype:
             m_f = re.search(r'([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f_found)
             m_e = re.search(r'([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f_expected)
@@ -671,7 +668,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                 remediation_items.append((m_f.group(1), m_e.group(1), 'header'))
                 remediation_items.append((m_f.group(1).replace(',', ''), m_e.group(1).replace(',', ''), 'header'))
 
-        # 3. Unapproved Promotional Cashback Banner & Claims (Banner & Footnotes: y > 150)
+        # 3. Unapproved Promotional Cashback Banner & Claims (Affordability banner & Footnotes: bottom 60% of page)
         elif "Unapproved Cashback" in ftype:
             wrong_num = extract_numeric(f_found)
             allowed_cbs = [it["cashback_num"] for it in hardware_items_on_ticket if it.get("cashback_num")]
@@ -684,12 +681,15 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
     redacted_rects = []
     has_edits = False
 
+    header_y_cutoff = page_fix.rect.height * 0.35
+    banner_y_cutoff = page_fix.rect.height * 0.40
+
     for wrong_str, right_str, zone in remediation_items:
         rects = page_fix.search_for(wrong_str)
         for r in rects:
-            if zone == 'header' and r.y0 >= 90:
+            if zone == 'header' and r.y0 >= header_y_cutoff:
                 continue
-            if zone == 'banner_footnotes' and r.y0 <= 150:
+            if zone == 'banner_footnotes' and r.y0 <= banner_y_cutoff:
                 continue
 
             if any(r.intersects(existing) and abs(r.x0 - existing.x0) < 2 for existing in redacted_rects):
@@ -710,6 +710,38 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             )
             has_edits = True
 
+    # 4. Correct Product Hardware Matrix Table Prices (Table zone: 25% to 65% of page)
+    table_y_top = page_fix.rect.height * 0.25
+    table_y_bottom = page_fix.rect.height * 0.65
+
+    for f in audit_findings:
+        if f.get("status") == "fail" and f.get("category") == "Product Price Verification":
+            m_exp = re.search(r'₹?\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f.get("expected", ""))
+            if not m_exp:
+                continue
+            right_val_fmt = m_exp.group(1)
+            for p_num in pdf_numeric_prices:
+                if p_num not in all_authorized_excel_numbers and p_num > 1000:
+                    for wrong_candidate in [f"{p_num:,}", str(p_num)]:
+                        for r in page_fix.search_for(wrong_candidate):
+                            if table_y_top <= r.y0 <= table_y_bottom:
+                                if any(r.intersects(existing) for existing in redacted_rects):
+                                    continue
+                                redacted_rects.append(r)
+                                fontname, color, origin_y = get_span_style_at_rect(page_fix, r, wrong_candidate)
+                                bounded_size = max(3.5, min(round(r.height * 0.82, 1), 12.5))
+                                page_fix.add_redact_annot(
+                                    r,
+                                    text=right_val_fmt,
+                                    fontname=fontname,
+                                    fontsize=bounded_size,
+                                    text_color=color,
+                                    fill=(1, 1, 1),
+                                    align=fitz.TEXT_ALIGN_LEFT
+                                )
+                                has_edits = True
+
+    # Clean unreplaced template placeholders (matches literal unfilled designer templates only)
     promo_matches_fix = page_fix.search_for("Add Affordability Messaging Here")
     for r in promo_matches_fix:
         page_fix.add_redact_annot(r, fill=(1, 1, 1))
