@@ -442,6 +442,10 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
 
         escaped_model = re.escape(model_name.lower()).replace(r'\(', r'[\(\s]*').replace(r'\)', r'[\)\s]*')
         card_start_match = re.search(escaped_model + r'(?:[^\n₹]{0,60})?(?:starting\s*)?₹\s*([0-9,]+)\*?', normalized_full_text, re.IGNORECASE)
+        if not card_start_match:
+            card_start_match = re.search(r'₹\s*([0-9,]+)\*?\s*or\s*₹?\s*([0-9,]+)\*?\*?\s*p\.m\.', normalized_full_text, re.IGNORECASE)
+        if not card_start_match:
+            card_start_match = re.search(r'starting\s*(?:[^\n₹]{0,25})?₹?\s*([0-9,]+)\*?', normalized_full_text, re.IGNORECASE)
 
         if card_start_match:
             pdf_card_start_price = extract_numeric(card_start_match.group(1))
@@ -460,14 +464,15 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                 rects_to_mark = page.search_for(price_str_to_search) or page.search_for(str(pdf_card_start_price))
 
                 for r in rects_to_mark:
-                    annot = page.add_highlight_annot(r)
-                    annot.set_colors(stroke=(1, 0, 0))
-                    annot.update()
-                    note = page.add_text_annot(
-                        r.top_right,
-                        f"STARTING PRICE MISMATCH [{model_name}]: Found {format_inr(pdf_card_start_price)}*, but Excel mandates {format_inr(model_exp_eff)}* (MRP {format_inr(model_exp_mrp)} minus {format_inr(base_item.get('cashback_num') or 0)} Cashback from {excel_filename})."
-                    )
-                    note.update()
+                    if r.y0 < (page.rect.height * 0.35):
+                        annot = page.add_highlight_annot(r)
+                        annot.set_colors(stroke=(1, 0, 0))
+                        annot.update()
+                        note = page.add_text_annot(
+                            r.top_right,
+                            f"STARTING PRICE MISMATCH [{model_name}]: Found {format_inr(pdf_card_start_price)}*, but Excel mandates {format_inr(model_exp_eff)}* (MRP {format_inr(model_exp_mrp)} minus {format_inr(base_item.get('cashback_num') or 0)} Cashback from {excel_filename})."
+                        )
+                        note.update()
 
     for model_name, items_list in model_groups.items():
         loan_items = [it["loan_num"] for it in items_list if (it.get("loan_num") and it["loan_num"] >= 100)]
@@ -477,6 +482,8 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
 
         escaped_model = re.escape(model_name.lower()).replace(r'\(', r'[\(\s]*').replace(r'\)', r'[\)\s]*')
         card_emi_match = re.search(escaped_model + r'(?:[^\n₹]{0,60})?or\s*₹?\s*(\d[\d,]*)\*?\*?\s*p\.m\.', normalized_full_text, re.IGNORECASE)
+        if not card_emi_match:
+            card_emi_match = re.search(r'or\s*₹?\s*(\d[\d,]*)\*?\*?\s*p\.m\.', normalized_full_text, re.IGNORECASE)
 
         if card_emi_match:
             pdf_card_emi = extract_numeric(card_emi_match.group(1))
@@ -492,11 +499,12 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
                 price_str = f"{pdf_card_emi:,}"
                 rects = page.search_for(price_str) or page.search_for(str(pdf_card_emi))
                 for r in rects:
-                    annot = page.add_highlight_annot(r)
-                    annot.set_colors(stroke=(1, 0, 0))
-                    annot.update()
-                    note = page.add_text_annot(r.top_right, f"EMI MISMATCH [{model_name}]: Stated {format_inr(pdf_card_emi)} p.m., expected {format_inr(exp_model_emi)} p.m. from {excel_filename}")
-                    note.update()
+                    if r.y0 < (page.rect.height * 0.35):
+                        annot = page.add_highlight_annot(r)
+                        annot.set_colors(stroke=(1, 0, 0))
+                        annot.update()
+                        note = page.add_text_annot(r.top_right, f"EMI MISMATCH [{model_name}]: Stated {format_inr(pdf_card_emi)} p.m., expected {format_inr(exp_model_emi)} p.m. from {excel_filename}")
+                        note.update()
 
     unique_models = {}
     for it in hardware_items_on_ticket:
@@ -519,6 +527,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
             "status": "pass" if model_matched else "fail"
         })
 
+    # F) Unapproved Promotional Cashback Banner Detection
     allowed_cashback_amounts = set(it["cashback_num"] for it in hardware_items_on_ticket if it.get("cashback_num"))
     pdf_cashback_claims = re.findall(r'(?:up\s*to\s*)?₹?\s*([0-9,]+)\*?\s*instant\s*cashback', normalized_full_text, re.IGNORECASE)
     pdf_cashback_claims += re.findall(r'cashback\s*of\s*₹?\s*([0-9,]+)', normalized_full_text, re.IGNORECASE)
@@ -593,7 +602,7 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
 
     # -------------------------------------------------------------
     # PRECISION IN-PLACE AUTO-CORRECTION ENGINE
-    # Preserves original font, size, baseline, and layout with zero overlap
+    # Preserves original font, size, baseline, and currency symbol (₹)
     # -------------------------------------------------------------
     try:
         doc_fix = fitz.open(pdf_path, filetype="pdf")
@@ -601,7 +610,42 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
         doc_fix = fitz.open(pdf_path)
     page_fix = doc_fix[0]
 
-    replacements = {}
+    def get_span_style_at_rect(page, rect, target_text=""):
+        text_dict = page.get_text("dict")
+        best_span = None
+        max_overlap = 0.0
+
+        for block in text_dict.get("blocks", []):
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    sbox = fitz.Rect(span["bbox"])
+                    intersect_rect = rect.intersect(sbox)
+                    if not intersect_rect.is_empty:
+                        overlap = intersect_rect.get_area()
+                        if overlap > max_overlap:
+                            max_overlap = overlap
+                            best_span = span
+
+        if best_span is not None:
+            size = best_span.get("size", (rect.y1 - rect.y0) * 0.85)
+            font_str = str(best_span.get("font", "")).lower()
+            flags = best_span.get("flags", 0)
+            is_bold = ("bold" in font_str or "semibold" in font_str or "black" in font_str or bool(flags & 16))
+            fontname = "hebo" if is_bold else "helv"
+            color_int = best_span.get("color", 0)
+            try:
+                r_col = ((color_int >> 16) & 255) / 255.0
+                g_col = ((color_int >> 8) & 255) / 255.0
+                b_col = (color_int & 255) / 255.0
+                color = (r_col, g_col, b_col)
+            except Exception:
+                color = (0, 0, 0)
+            origin_y = best_span.get("origin", (0, rect.y1 - 1.5))[1]
+            return size, fontname, color, origin_y
+
+        return (rect.y1 - rect.y0) * 0.85, "helv", (0, 0, 0), rect.y1 - 1.5
+
+    remediation_items = []
 
     for f in audit_findings:
         if f.get("status") != "fail":
@@ -610,97 +654,123 @@ def audit_single_pdf(pdf_path, original_filename, price_db, terms_clauses, excel
         f_found = f.get("found", "")
         f_expected = f.get("expected", "")
 
+        # 1. Starting Offer Price (Header zone: top 35% of page)
         if "Starting Offer Price" in ftype:
-            m_f = re.search(r'₹?\s*([0-9,]+)', f_found)
-            m_e = re.search(r'₹?\s*([0-9,]+)', f_expected)
-            if m_f and m_e:
-                w_str = m_f.group(1).replace(',', '')
-                r_str = m_e.group(1).replace(',', '')
-                replacements[m_f.group(1)] = m_e.group(1)
-                replacements[w_str] = r_str
+            m_f = re.search(r'([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f_found)
+            m_e = re.search(r'([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f_expected)
+            if m_f and m_e and m_f.group(1) != m_e.group(1):
+                remediation_items.append((m_f.group(1), m_e.group(1), 'header'))
+                remediation_items.append((m_f.group(1).replace(',', ''), m_e.group(1).replace(',', ''), 'header'))
 
+        # 2. Starting Monthly EMI (Header zone: top 35% of page)
         elif "Monthly EMI" in ftype:
-            m_f = re.search(r'₹?\s*([0-9,]+)', f_found)
-            m_e = re.search(r'₹?\s*([0-9,]+)', f_expected)
-            if m_f and m_e:
-                w_str = m_f.group(1).replace(',', '')
-                r_str = m_e.group(1).replace(',', '')
-                replacements[m_f.group(1)] = m_e.group(1)
-                replacements[w_str] = r_str
+            m_f = re.search(r'([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f_found)
+            m_e = re.search(r'([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f_expected)
+            if m_f and m_e and m_f.group(1) != m_e.group(1):
+                remediation_items.append((m_f.group(1), m_e.group(1), 'header'))
+                remediation_items.append((m_f.group(1).replace(',', ''), m_e.group(1).replace(',', ''), 'header'))
 
+        # 3. Promotional Cashback Banner (Mid-page Banner ONLY: between 50% and 65% of page height)
+        # Avoids modifying dense multi-line footnote text to prevent font collision
         elif "Unapproved Cashback" in ftype:
             wrong_num = extract_numeric(f_found)
             allowed_cbs = [it["cashback_num"] for it in hardware_items_on_ticket if it.get("cashback_num")]
             if wrong_num and allowed_cbs:
                 right_cb = max(allowed_cbs)
-                replacements[f"{wrong_num:,}"] = f"{right_cb:,}"
-                replacements[str(wrong_num)] = str(right_cb)
+                if wrong_num != right_cb:
+                    remediation_items.append((f"{wrong_num:,}", f"{right_cb:,}", 'banner_only'))
+                    remediation_items.append((str(wrong_num), str(right_cb), 'banner_only'))
 
-    remediation_queue = []
-    processed_spans = set()
+    redacted_rects = []
+    has_edits = False
 
-    text_dict = page_fix.get_text("dict")
-    for block in text_dict.get("blocks", []):
-        if "lines" not in block:
-            continue
-        for line in block.get("lines", []):
-            for span in line.get("spans", []):
-                span_text = span.get("text", "")
-                if not span_text.strip():
-                    continue
+    header_y_cutoff = page_fix.rect.height * 0.35
+    banner_y_min = page_fix.rect.height * 0.50
+    banner_y_max = page_fix.rect.height * 0.65
 
-                modified_text = span_text
-                needs_update = False
-                for wrong_val, correct_val in replacements.items():
-                    if wrong_val in modified_text:
-                        modified_text = modified_text.replace(wrong_val, correct_val)
-                        needs_update = True
+    for wrong_str, right_str, zone in remediation_items:
+        # Search for exact numeric digits (excludes ₹ to preserve original vector symbol)
+        rects = page_fix.search_for(wrong_str)
+        for r in rects:
+            # Strictly isolate by vertical position
+            if zone == 'header' and r.y0 >= header_y_cutoff:
+                continue
+            if zone == 'banner_only' and not (banner_y_min <= r.y0 <= banner_y_max):
+                continue
 
-                if needs_update and modified_text != span_text:
-                    bbox = fitz.Rect(span["bbox"])
-                    redact_rect = fitz.Rect(bbox.x0 - 0.5, bbox.y0, bbox.x1 + 0.5, bbox.y1)
-                    
-                    span_key = (round(bbox.x0, 1), round(bbox.y0, 1), round(bbox.x1, 1), round(bbox.y1, 1))
-                    if span_key not in processed_spans:
-                        processed_spans.add(span_key)
-                        page_fix.add_redact_annot(redact_rect, fill=(1, 1, 1))
-                        
-                        origin = fitz.Point(span.get("origin", (bbox.x0, bbox.y1 - 1.5)))
-                        size = span.get("size", 8.5)
-                        font_str = str(span.get("font", "")).lower()
-                        flags = span.get("flags", 0)
-                        is_bold = ("bold" in font_str or "semibold" in font_str or "black" in font_str or bool(flags & 16))
-                        fontname = "hebo" if is_bold else "helv"
-                        
-                        color_int = span.get("color", 0)
-                        try:
-                            r_col = ((color_int >> 16) & 255) / 255.0
-                            g_col = ((color_int >> 8) & 255) / 255.0
-                            b_col = (color_int & 255) / 255.0
-                            color = (r_col, g_col, b_col)
-                        except Exception:
-                            color = (0, 0, 0)
+            if any(r.intersects(existing) and abs(r.x0 - existing.x0) < 2 for existing in redacted_rects):
+                continue
+            redacted_rects.append(r)
 
-                        remediation_queue.append((origin, modified_text, size, fontname, color))
+            size, fontname, color, origin_y = get_span_style_at_rect(page_fix, r, wrong_str)
+            bounded_size = max(3.5, min(round(r.height * 0.82, 1), 12.5))
 
+            # Redact digits in place; the preceding ₹ is left untouched
+            page_fix.add_redact_annot(
+                r,
+                text=right_str,
+                fontname=fontname,
+                fontsize=bounded_size,
+                text_color=color,
+                fill=(1, 1, 1),
+                align=fitz.TEXT_ALIGN_LEFT
+            )
+            has_edits = True
+
+    # 4. Correct Product Hardware Matrix Table Prices (Table zone: 25% to 50% of page height)
+    table_y_top = page_fix.rect.height * 0.25
+    table_y_bottom = page_fix.rect.height * 0.50
+
+    for f in audit_findings:
+        if f.get("status") == "fail" and f.get("category") == "Product Price Verification":
+            m_exp = re.search(r'₹?\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,})', f.get("expected", ""))
+            if not m_exp:
+                continue
+            right_val_fmt = m_exp.group(1)
+            for p_num in pdf_numeric_prices:
+                if p_num not in all_authorized_excel_numbers and p_num > 1000:
+                    for wrong_candidate in [f"{p_num:,}", str(p_num)]:
+                        for r in page_fix.search_for(wrong_candidate):
+                            if table_y_top <= r.y0 <= table_y_bottom:
+                                if any(r.intersects(existing) for existing in redacted_rects):
+                                    continue
+                                redacted_rects.append(r)
+                                size, fontname, color, origin_y = get_span_style_at_rect(page_fix, r, wrong_candidate)
+                                bounded_size = max(3.5, min(round(r.height * 0.82, 1), 12.5))
+                                page_fix.add_redact_annot(
+                                    r,
+                                    text=right_val_fmt,
+                                    fontname=fontname,
+                                    fontsize=bounded_size,
+                                    text_color=color,
+                                    fill=(1, 1, 1),
+                                    align=fitz.TEXT_ALIGN_LEFT
+                                )
+                                has_edits = True
+
+    # Clean unreplaced template placeholders (matches literal unfilled designer templates only)
     promo_matches_fix = page_fix.search_for("Add Affordability Messaging Here")
     for r in promo_matches_fix:
         page_fix.add_redact_annot(r, fill=(1, 1, 1))
+        has_edits = True
 
     placeholders_fix = page_fix.search_for("₹000.00") + page_fix.search_for("₹000")
-    for r in placeholders_fix:
-        page_fix.add_redact_annot(r, fill=(1, 1, 1))
+    for idx, r in enumerate(placeholders_fix):
+        rep_price = price_db[idx]["mrp_str"] if idx < len(price_db) else ""
+        if rep_price:
+            page_fix.add_redact_annot(
+                r,
+                text=rep_price,
+                fontname="helv",
+                fontsize=8.5,
+                text_color=(0, 0, 0),
+                fill=(1, 1, 1),
+                align=fitz.TEXT_ALIGN_LEFT
+            )
+            has_edits = True
 
-    if remediation_queue or promo_matches_fix or placeholders_fix:
+    if has_edits:
         page_fix.apply_redactions()
-
-        for origin, text_to_insert, size, fontname, color in remediation_queue:
-            page_fix.insert_text(origin, text_to_insert, fontsize=size, fontname=fontname, color=color)
-
-        for idx, r in enumerate(placeholders_fix):
-            rep_price = price_db[idx]["mrp_str"] if idx < len(price_db) else ""
-            if rep_price:
-                page_fix.insert_text(fitz.Point(r.x0, r.y1 - 1.5), rep_price, fontsize=8.5, fontname="helv", color=(0, 0, 0))
 
     doc_fix.save(corrected_path, garbage=4, deflate=True)
     doc_fix.close()
